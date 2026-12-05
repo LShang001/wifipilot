@@ -1,0 +1,305 @@
+import { invoke } from "@tauri-apps/api/core";
+
+// ------------------------------------------------------------ 后端类型 ---
+
+export type Health = "unknown" | "healthy" | "degraded" | "failed";
+
+export type Reason =
+  | "ok"
+  | "not_associated"
+  | "no_address"
+  | "dns_failure"
+  | "tls_failure"
+  | "captive_portal"
+  | "timeout"
+  | "transport_failure"
+  | "slow"
+  | "probe_busy";
+
+export type Band = "unknown" | "ghz24" | "ghz5" | "ghz6";
+
+export interface Sample {
+  health: Health;
+  latency_ms: number;
+  reasons: Reason[];
+}
+
+export interface Network {
+  ssid: string;
+  signal: number;
+  band: Band;
+  saved: boolean;
+  connected: boolean;
+  hotspot: boolean;
+  metered: boolean;
+}
+
+export interface Scored {
+  ssid: string;
+  score: number;
+  eligible: boolean;
+  why: string;
+  parts: Record<string, number>;
+}
+
+export type Action = "none" | "radio_on" | "switch" | "failback" | "suspend";
+
+export interface Decision {
+  action: Action;
+  target: string;
+  trigger: string;
+  reason: string;
+  sample: Sample | null;
+  candidates: Scored[];
+}
+
+export interface PolicyEvent {
+  time_ms: number;
+  kind: string;
+  ssid: string;
+  target: string;
+  health: Health;
+  trigger: string;
+  message: string;
+}
+
+export interface NetStatus {
+  ssid: string;
+  fail_streak: number;
+  ok_streak: number;
+  backoff_until: number | null;
+  latency_ema_ms: number | null;
+  recent: Health[];
+  last_fail: number | null;
+  last_ok: number | null;
+}
+
+export interface ControllerStatus {
+  current: string;
+  pending: string;
+  suspended: boolean;
+  last_switch: number | null;
+  networks: NetStatus[];
+}
+
+export interface DaemonState {
+  running: boolean;
+  dry_run: boolean;
+  base_interval_ms: number;
+  interval_ms: number;
+  healthy_streak: number;
+  last_decision: Decision | null;
+  last_tick_ms: number | null;
+}
+
+export interface SamplePoint {
+  t: number;
+  ssid: string;
+  health: Health;
+  latency_ms: number;
+}
+
+export interface NetworkPolicy {
+  ssid: string;
+  priority: number;
+  enabled: boolean;
+}
+
+export interface Endpoint {
+  url: string;
+  status: number;
+  body: string;
+}
+
+export interface ConfigFile {
+  interface: string;
+  check_interval_sec: number;
+  hard_fail_threshold: number;
+  intermittent_threshold: number;
+  intermittent_window: number;
+  slow_window_sec: number;
+  slow_latency_ms: number;
+  cooldown_sec: number;
+  min_switch_gap_sec: number;
+  failback: boolean;
+  failback_stable_sec: number;
+  backoff_base_sec: number;
+  backoff_max_sec: number;
+  exclude_hotspot: boolean;
+  exclude_metered: boolean;
+  recover_disconnected: boolean;
+  adaptive_interval: boolean;
+  verify_timeout_sec: number;
+  networks: NetworkPolicy[];
+  hotspot_patterns: string[];
+  metered: string[];
+  probes: Endpoint[];
+  probe_timeout_sec: number;
+  log_path: string;
+}
+
+export interface Snapshot {
+  status: ControllerStatus;
+  daemon: DaemonState;
+  samples: SamplePoint[];
+  events: PolicyEvent[];
+  config: ConfigFile;
+  config_path: string;
+  log_path: string | null;
+  source_ip: string;
+  connection: Connection;
+  radio_on: boolean;
+  tunnel_up: boolean;
+  uptime_ms: number;
+}
+
+export interface Connection {
+  connected: boolean;
+  ssid: string;
+  signal: number;
+  rx_rate_kbps: number;
+  tx_rate_kbps: number;
+  profile: string;
+  band: Band;
+}
+
+export interface StatusNow {
+  radio_on: boolean;
+  connection: Connection;
+  sample: Sample;
+  source_ip: string;
+  tunnel_up: boolean;
+}
+
+export interface ScanResult {
+  radio_on: boolean;
+  current: string;
+  visible: boolean;
+  networks: Network[];
+}
+
+export interface RankResult {
+  current: string;
+  candidates: Scored[];
+}
+
+export interface EndpointResult {
+  url: string;
+  ok: boolean;
+  status: number;
+  latency_ms: number;
+  reason: Reason;
+  portal: boolean;
+}
+
+export interface AdapterInfo {
+  description: string;
+  guid: string;
+  state: number;
+}
+
+export interface Diag {
+  adapters: AdapterInfo[];
+  source_ip: string;
+  tunnel_up: boolean;
+  config_path: string;
+  config_exists: boolean;
+  log_path: string | null;
+  log_error: string | null;
+  version: string;
+}
+
+// ------------------------------------------------------------ 调用封装 ---
+
+export const api = {
+  snapshot: () => invoke<Snapshot>("snapshot"),
+  status: () => invoke<StatusNow>("status"),
+  scan: () => invoke<ScanResult>("scan"),
+  rank: () => invoke<RankResult>("rank"),
+  probeEndpoints: () => invoke<{ endpoints: EndpointResult[] }>("probe_endpoints"),
+  evaluate: (apply: boolean) => invoke<{ decision: Decision }>("evaluate", { apply }),
+  switchTo: (ssid: string) => invoke<{ switched_to: string }>("switch", { ssid }),
+  requestTick: () => invoke<void>("request_tick"),
+  setDaemon: (patch: { running?: boolean; dry_run?: boolean }) =>
+    invoke<DaemonState>("set_daemon", { patch }),
+  configGet: () => invoke<{ config: ConfigFile; path: string; exists: boolean }>("config_get"),
+  configSave: (config: ConfigFile) => invoke<{ saved: boolean }>("config_save", { config }),
+  configReset: () => invoke<{ reset: boolean }>("config_reset"),
+  history: (args: { limit?: number; kinds?: string[]; sinceMs?: number }) =>
+    invoke<{ events: PolicyEvent[] }>("history", {
+      limit: args.limit,
+      kinds: args.kinds,
+      sinceMs: args.sinceMs,
+    }),
+  diag: () => invoke<Diag>("diag"),
+  probeSettings: () =>
+    invoke<{ timeout_ms: number; slow_latency_ms: number; endpoints: Endpoint[] }>("probe_settings"),
+};
+
+// ------------------------------------------------------------ 显示映射 ---
+
+export const healthLabel: Record<Health, string> = {
+  healthy: "有网",
+  degraded: "很慢",
+  failed: "断网",
+  unknown: "未知",
+};
+
+export const reasonLabel: Record<Reason, string> = {
+  ok: "正常",
+  not_associated: "未关联",
+  no_address: "没有地址",
+  dns_failure: "域名解析失败",
+  tls_failure: "证书或 TLS 失败",
+  captive_portal: "需要登录认证",
+  timeout: "超时",
+  transport_failure: "连接失败",
+  slow: "响应过慢",
+  probe_busy: "探测进行中",
+};
+
+export const bandLabel: Record<Band, string> = {
+  unknown: "未知",
+  ghz24: "2.4 GHz",
+  ghz5: "5 GHz",
+  ghz6: "6 GHz",
+};
+
+export const actionLabel: Record<Action, string> = {
+  none: "保持不动",
+  radio_on: "打开射频",
+  switch: "切换网络",
+  failback: "回切首选",
+  suspend: "暂停干预",
+};
+
+export const triggerLabel: Record<string, string> = {
+  "": "无",
+  none: "无",
+  hard_down: "连续断网",
+  intermittent: "间歇断网",
+  sustained_slow: "持续高延迟",
+  disconnected: "没有关联",
+  failback: "回切",
+};
+
+export const eventKindLabel: Record<string, string> = {
+  switch: "切换",
+  verified: "验证通过",
+  verify: "验证失败",
+  failback: "回切",
+  revert: "退回",
+  suspend: "暂停",
+  radio: "射频",
+  status: "状态",
+  error: "错误",
+};
+
+export const scorePartLabel: Record<string, string> = {
+  priority: "优先级",
+  success: "历史成功率",
+  latency: "延迟",
+  signal: "信号",
+  band: "频段",
+  penalty: "失败惩罚",
+};

@@ -1,0 +1,8 @@
+# Windows 上如果 MSVC 工具链缺 link.exe（只装了 BuildTools 的机器常见），
+# 可以改用 gnu 目标：rustup toolchain install stable-x86_64-pc-windows-gnu，
+# 并在项目根放一个 rust-toolchain.toml 指定它。
+#
+# 链接器默认用 PATH 里的 gcc（MinGW-w64 或 Strawberry Perl 自带的都行）。
+# 需要指定别的位置时取消下面这行的注释并改成实际路径：
+[target.x86_64-pc-windows-gnu]
+# linker = "C:\\path\\to\\gcc.exe"

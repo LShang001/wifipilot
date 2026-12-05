@@ -1,0 +1,32 @@
+[package]
+name = "wifipilot-desktop"
+version = "0.3.0"
+description = "WiFi 没网时自动换网的桌面端"
+edition = "2021"
+
+[lib]
+name = "wifipilot_desktop_lib"
+# 只留 rlib：MinGW 链接器导出 cdylib 时会撞上「export ordinal too large」上限，
+# 桌面端只需要可执行文件直接链接这个库。
+crate-type = ["rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# 探测只需要 HTTP/HTTPS 客户端，TLS 走 rustls，不引入系统 OpenSSL。
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+# 托盘图标在编译期嵌入为 PNG，运行时解码成 RGBA。
+png = "0.17"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

@@ -1,0 +1,203 @@
+//! 前端能调用的命令。
+//!
+//! 会阻塞的命令（探测、扫描、评估）都放到 blocking 线程池里跑，
+//! 避免卡住 Tauri 的异步运行时。
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tauri::State;
+
+use crate::config;
+use crate::state::Shared;
+
+type S<'a> = State<'a, Arc<Shared>>;
+
+fn blocking<F, T>(f: F) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    Box::pin(async move {
+        tauri::async_runtime::spawn_blocking(f)
+            .await
+            .map_err(|e| format!("后台任务失败：{e}"))
+    })
+}
+
+/// 一次性拿到界面需要的全部状态。
+#[tauri::command]
+pub fn snapshot(state: S) -> serde_json::Value {
+    state.snapshot()
+}
+
+/// 当前连接、射频、一次探测、探测源地址与是否有隧道网卡。
+#[tauri::command]
+pub async fn status(state: S<'_>) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || shared.status_now()).await
+}
+
+/// 附近与已保存的网络。
+#[tauri::command]
+pub async fn scan(state: S<'_>) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || shared.scan_now()).await?
+}
+
+/// 按当前策略给候选网络打分。
+#[tauri::command]
+pub async fn rank(state: S<'_>) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || shared.rank_now()).await?
+}
+
+/// 逐端点探测结果。
+#[tauri::command]
+pub async fn probe_endpoints(state: S<'_>) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || serde_json::json!({ "endpoints": shared.platform.probe_endpoints() })).await
+}
+
+/// 立刻评估一次。apply 为假时只报告会做什么。
+#[tauri::command]
+pub async fn evaluate(state: S<'_>, apply: bool) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let dec = shared.evaluate(apply);
+        serde_json::json!({ "decision": dec })
+    })
+    .await
+}
+
+/// 连接到某个已保存的网络。
+#[tauri::command]
+pub async fn switch(state: S<'_>, ssid: String) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        shared.platform.wifi().connect(&ssid)?;
+        Ok(serde_json::json!({ "switched_to": ssid }))
+    })
+    .await?
+}
+
+/// 请守护线程立刻评估一次。
+#[tauri::command]
+pub fn request_tick(state: S) {
+    state.request_tick();
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DaemonPatch {
+    pub running: Option<bool>,
+    pub dry_run: Option<bool>,
+}
+
+/// 改守护状态：暂停或恢复、演练或真实切换。
+#[tauri::command]
+pub fn set_daemon(state: S, patch: DaemonPatch) -> crate::state::DaemonState {
+    let mut d = state.daemon.lock().unwrap();
+    if let Some(running) = patch.running {
+        d.running = running;
+    }
+    if let Some(dry) = patch.dry_run {
+        d.dry_run = dry;
+    }
+    d.clone()
+}
+
+/// 读配置与它的路径。
+#[tauri::command]
+pub fn config_get(state: S) -> serde_json::Value {
+    let cfg = state.platform.config();
+    serde_json::json!({
+        "config": cfg,
+        "path": state.cfg_path.display().to_string(),
+        "exists": state.cfg_path.exists(),
+    })
+}
+
+/// 保存配置并让策略与探测器立即生效。
+#[tauri::command]
+pub async fn config_save(state: S<'_>, config: config::File) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        config.validate()?;
+        config.save(&shared.cfg_path)?;
+        shared.platform.set_config(config.clone())?;
+        shared.ctl.lock().unwrap().set_config(config.policy());
+        let base = shared.platform.config().policy().check_interval;
+        let mut d = shared.daemon.lock().unwrap();
+        d.base_interval_ms = base.as_millis() as u64;
+        d.interval_ms = d.base_interval_ms;
+        d.healthy_streak = 0;
+        Ok(serde_json::json!({ "saved": true }))
+    })
+    .await?
+}
+
+/// 恢复默认配置并写盘。
+#[tauri::command]
+pub async fn config_reset(state: S<'_>) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let cfg = config::File::default();
+        cfg.save(&shared.cfg_path)?;
+        shared.platform.set_config(cfg.clone())?;
+        shared.ctl.lock().unwrap().set_config(cfg.policy());
+        Ok(serde_json::json!({ "reset": true }))
+    })
+    .await?
+}
+
+/// 内存里的最近事件，可按类型与时间过滤。
+#[tauri::command]
+pub fn history(state: S, limit: Option<usize>, kinds: Option<Vec<String>>, since_ms: Option<i64>) -> serde_json::Value {
+    let events = state.events.lock().unwrap();
+    let want: Option<Vec<String>> = kinds.map(|k| k.iter().map(|s| s.to_lowercase()).collect());
+    let cutoff = since_ms.unwrap_or(0);
+    let mut out: Vec<_> = events
+        .iter()
+        .filter(|e| e.time_ms >= cutoff)
+        .filter(|e| match &want {
+            Some(w) => w.contains(&e.kind.to_lowercase()),
+            None => true,
+        })
+        .cloned()
+        .collect();
+    if let Some(n) = limit {
+        if out.len() > n {
+            out.drain(0..out.len() - n);
+        }
+    }
+    serde_json::json!({ "events": out })
+}
+
+/// 诊断信息：网卡、源地址、隧道、路径。
+#[tauri::command]
+pub fn diag(state: S) -> serde_json::Value {
+    let adapters = state.adapters();
+    let ip = state.platform.refresh_source_ip();
+    serde_json::json!({
+        "adapters": adapters,
+        "source_ip": ip,
+        "tunnel_up": crate::netif::any_tunnel_up(),
+        "config_path": state.cfg_path.display().to_string(),
+        "config_exists": state.cfg_path.exists(),
+        "log_path": state.log.path().map(|p| p.display().to_string()),
+        "log_error": state.log.err(),
+        "version": env!("CARGO_PKG_VERSION"),
+    })
+}
+
+/// 探测超时与慢阈值，界面做说明用。
+#[tauri::command]
+pub fn probe_settings(state: S) -> serde_json::Value {
+    let cfg = state.platform.config();
+    serde_json::json!({
+        "timeout_ms": Duration::from_secs(cfg.probe_timeout_sec.max(1) as u64).as_millis() as u64,
+        "slow_latency_ms": cfg.slow_latency_ms,
+        "endpoints": cfg.probes,
+    })
+}

@@ -1,0 +1,268 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"wifipilot/internal/policy"
+	"wifipilot/internal/probe"
+)
+
+// File is the on-disk configuration. Durations are seconds or milliseconds so
+// the file stays readable and hand-editable.
+type File struct {
+	Interface             string                 `json:"interface"`
+	CheckIntervalSec      int                    `json:"check_interval_sec"`
+	HardFailThreshold     int                    `json:"hard_fail_threshold"`
+	IntermittentThreshold int                    `json:"intermittent_threshold"`
+	IntermittentWindow    int                    `json:"intermittent_window"`
+	SlowWindowSec         int                    `json:"slow_window_sec"`
+	SlowLatencyMs         int                    `json:"slow_latency_ms"`
+	CooldownSec           int                    `json:"cooldown_sec"`
+	MinSwitchGapSec       int                    `json:"min_switch_gap_sec"`
+	Failback              bool                   `json:"failback"`
+	FailbackStableSec     int                    `json:"failback_stable_sec"`
+	BackoffBaseSec        int                    `json:"backoff_base_sec"`
+	BackoffMaxSec         int                    `json:"backoff_max_sec"`
+	ExcludeHotspot        bool                   `json:"exclude_hotspot"`
+	ExcludeMetered        bool                   `json:"exclude_metered"`
+	RecoverDisconnected   bool                   `json:"recover_disconnected"`
+	AdaptiveInterval      bool                   `json:"adaptive_interval"`
+	VerifyTimeoutSec      int                    `json:"verify_timeout_sec"`
+	Networks              []policy.NetworkPolicy `json:"networks"`
+	HotspotPatterns       []string               `json:"hotspot_patterns"`
+	Metered               []string               `json:"metered"`
+	Probes                []probe.Endpoint       `json:"probes"`
+	ProbeTimeoutSec       int                    `json:"probe_timeout_sec"`
+	LogPath               string                 `json:"log_path"`
+}
+
+// Default returns a usable configuration with no managed list, which means
+// "every saved network is a candidate".
+func Default() File {
+	return File{
+		CheckIntervalSec:      10,
+		HardFailThreshold:     3,
+		IntermittentThreshold: 6,
+		IntermittentWindow:    20,
+		SlowWindowSec:         120,
+		SlowLatencyMs:         2500,
+		CooldownSec:           60,
+		MinSwitchGapSec:       15,
+		Failback:              false,
+		FailbackStableSec:     300,
+		BackoffBaseSec:        30,
+		BackoffMaxSec:         1800,
+		ExcludeHotspot:        true,
+		ExcludeMetered:        true,
+		RecoverDisconnected:   true,
+		AdaptiveInterval:      true,
+		VerifyTimeoutSec:      30,
+		HotspotPatterns: []string{
+			"iPhone", "iPad", "Android", "Hotspot", "热点", "Personal Hotspot",
+			"HUAWEI", "Xiaomi", "Redmi", "realme", "OPPO", "vivo", "Galaxy",
+			"Honor", "HONOR", "OnePlus", "Pixel", "P40", "Mate", "NOVA",
+		},
+		Probes:          probe.DefaultEndpoints(),
+		ProbeTimeoutSec: 5,
+	}
+}
+
+// DefaultPath is %AppData%\wifipilot\config.json.
+//
+// The configuration is small, hand editable and belongs to the user, so it
+// stays in the roaming configuration directory and follows the profile to
+// other machines.
+func DefaultPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "wifipilot.json"
+	}
+	return filepath.Join(dir, "wifipilot", "config.json")
+}
+
+// DefaultLogPath is %LocalAppData%\wifipilot\logs\wifipilot.jsonl.
+//
+// The log is machine specific and keeps growing, so it stays in the local
+// cache directory. A roaming directory is synced between machines and must
+// not carry the log of one machine to another.
+func DefaultLogPath() string {
+	dir, err := os.UserCacheDir()
+	if err != nil {
+		return "wifipilot.jsonl"
+	}
+	return filepath.Join(dir, "wifipilot", "logs", "wifipilot.jsonl")
+}
+
+// Load reads a configuration file. A missing file yields the defaults.
+func Load(path string) (File, error) {
+	f := Default()
+	if path == "" {
+		path = DefaultPath()
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return f, nil
+		}
+		return f, err
+	}
+	if err := json.Unmarshal(b, &f); err != nil {
+		return f, fmt.Errorf("parse %s: %w", path, err)
+	}
+	return f, nil
+}
+
+// Save writes the configuration, creating the directory if needed.
+//
+// The content goes to a temporary sibling first and is renamed into place
+// afterwards, so a save that is killed halfway never leaves a truncated file
+// behind that would fail to parse on the next start.
+func (f File) Save(path string) error {
+	if path == "" {
+		path = DefaultPath()
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(f, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	tmp := path + ".tmp"
+	if err := writeTempFile(tmp, b); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return fmt.Errorf("replace %s: %w", path, err)
+	}
+	return nil
+}
+
+// writeTempFile writes b to tmp and closes it. A failed write removes the
+// temporary file again and never touches the target file.
+func writeTempFile(tmp string, b []byte) error {
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		f.Close()
+		os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// Policy converts the file into the policy configuration.
+func (f File) Policy() policy.Config {
+	return policy.Config{
+		CheckInterval:         time.Duration(f.CheckIntervalSec) * time.Second,
+		HardFailThreshold:     f.HardFailThreshold,
+		IntermittentThreshold: f.IntermittentThreshold,
+		IntermittentWindow:    f.IntermittentWindow,
+		SlowWindow:            time.Duration(f.SlowWindowSec) * time.Second,
+		SlowLatency:           time.Duration(f.SlowLatencyMs) * time.Millisecond,
+		Cooldown:              time.Duration(f.CooldownSec) * time.Second,
+		MinSwitchGap:          time.Duration(f.MinSwitchGapSec) * time.Second,
+		Failback:              f.Failback,
+		FailbackStable:        time.Duration(f.FailbackStableSec) * time.Second,
+		BackoffBase:           time.Duration(f.BackoffBaseSec) * time.Second,
+		BackoffMax:            time.Duration(f.BackoffMaxSec) * time.Second,
+		ExcludeHotspot:        f.ExcludeHotspot,
+		ExcludeMetered:        f.ExcludeMetered,
+		RecoverDisconnected:   f.RecoverDisconnected,
+		VerifyTimeout:         time.Duration(f.VerifyTimeoutSec) * time.Second,
+		Networks:              f.Networks,
+	}
+}
+
+// legacyLogPath is the log location used by the older versions.
+func legacyLogPath() string {
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "wifipilot", "wifipilot.jsonl")
+}
+
+// MigrateLegacyLog moves the log written by older versions from the roaming
+// configuration directory to the new local logs directory. It never deletes
+// anything and does nothing when the new file already exists.
+//
+// moved reports whether at least one file was moved. A file that cannot be
+// moved does not stop the remaining ones, the failures are returned together.
+func MigrateLegacyLog(newPath string) (moved bool, err error) {
+	old := legacyLogPath()
+	if old == "" {
+		return false, nil
+	}
+	if samePath(old, newPath) {
+		return false, nil
+	}
+	if _, err := os.Stat(newPath); err == nil {
+		return false, nil
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	if _, err := os.Stat(old); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
+		return false, err
+	}
+	var errs []error
+	for _, suffix := range []string{"", ".1", ".2", ".3"} {
+		src, dst := old+suffix, newPath+suffix
+		if _, err := os.Stat(src); err != nil {
+			if !os.IsNotExist(err) {
+				errs = append(errs, fmt.Errorf("stat %s: %w", src, err))
+			}
+			continue
+		}
+		if err := os.Rename(src, dst); err != nil {
+			errs = append(errs, fmt.Errorf("move %s: %w", src, err))
+			continue
+		}
+		moved = true
+	}
+	return moved, errors.Join(errs...)
+}
+
+// samePath compares two cleaned paths. Windows paths are compared case
+// insensitively because the filesystem ignores the case.
+func samePath(a, b string) bool {
+	a, b = filepath.Clean(a), filepath.Clean(b)
+	if a == b {
+		return true
+	}
+	return runtime.GOOS == "windows" && strings.EqualFold(a, b)
+}
+
+// Validate checks both the file values and the derived policy.
+func (f File) Validate() error {
+	if f.ProbeTimeoutSec <= 0 {
+		return fmt.Errorf("probe_timeout_sec must be positive")
+	}
+	for _, p := range f.Probes {
+		if p.URL == "" {
+			return fmt.Errorf("probe url must not be empty")
+		}
+	}
+	return f.Policy().Validate()
+}

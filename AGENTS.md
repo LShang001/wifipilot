@@ -1,0 +1,82 @@
+# AGENTS.md — wifipilot
+
+Windows 上「WiFi 没网时自动换到另一个可用 WiFi」的工具。仓库里有两套实现：
+
+- `cmd/`、`internal/` — Go 命令行版：单文件产物、零外部依赖，托盘、设置窗口、WLAN 与截图全部用 `syscall` 直连 Win32。
+- `desktop/` — Tauri 桌面版：纯 Rust 重写策略内核与无线层，React + TypeScript + Tailwind 界面。
+
+成熟度：原型。策略内核、CLI、托盘、桌面界面都已实现，**真实切换尚未在真机上做过完整验证**。
+
+## 命令
+
+### Go 命令行版
+
+需要 Go 1.24 或更高。`go` 不在 PATH 时用绝对路径调用，并固定缓存目录，避免它去下载 toolchain：
+
+```powershell
+$env:GOFLAGS='-mod=mod'; $env:GOTOOLCHAIN='local'
+go vet ./...
+go test ./internal/... ./cmd/...
+go build -o .\bin\wifipilot.exe ./cmd/wifipilot
+```
+
+只读自测（不会改网络）：`.\bin\wifipilot.exe status`、`scan`、`probe`、`rank`、`once`（不带 `--apply`）、`capabilities`。
+
+### Tauri 桌面版
+
+需要 Node 22+、pnpm、Rust 1.80+、WebView2。
+
+```powershell
+cd desktop
+pnpm install
+pnpm tauri dev        # 开发
+pnpm tauri build      # 打包
+```
+
+Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
+前端类型检查：`cd desktop && pnpm typecheck`。
+
+宣布完成前：跑完对应实现的三条命令，并确认 `git status` 里没有意外文件。
+
+## 关键路径
+
+| 路径 | 为什么必须知道 |
+| --- | --- |
+| `internal/wifi/wlan_windows.go` | WLAN 结构体偏移是实测值加双布局校验；改前先读 `parse_windows_test.go` |
+| `cmd/wifipilot/main.go` | 全部命令、退出码、usage 与 `capabilities` 的唯一来源 |
+| `internal/cliout/` | JSON 信封、退出码、字段投影（含点号路径）的唯一实现 |
+| `internal/winui/` 与 `internal/configui/` | 设置窗口是自绘的（Canvas 加自定义控件类），布局在 `configui` 的 `layout()` |
+| `internal/policy/` | 触发判定与回切逻辑，`policy_test.go` 是回归基准 |
+| `internal/mcp/` | stdio 上的 MCP 服务；工具清单在 `main.go` 的 `mcpTools()`，写工具靠 `--allow-write` 暴露 |
+| `desktop/src-tauri/src/policy/` | Rust 版策略内核，`tests.rs` 与 Go 版 `policy_test.go` 场景一一对应 |
+| `desktop/src-tauri/src/wifi.rs` | wlanapi 手写 FFI，偏移常量与双布局校验都在这里 |
+| `desktop/src-tauri/src/state.rs` | 守护循环、事件广播与命令之间的接线 |
+
+## 原则
+
+1. **Go 版零外部依赖** — 只用标准库与 `syscall`；需要新能力时先确认 Win32 直接做不到。Rust 版只引 Tauri、tokio、reqwest、serde、chrono、png。
+2. **只读优先** — 未获用户批准，不运行会改变网络或系统状态的命令（`once --apply`、`switch`、`autostart enable|disable`、`run`、`tray`）。
+3. **信任面** — 不做遥测、不静默自更新、不读取或传输 WiFi 密码、不删除 MOTW；设置窗口不监听任何端口。
+4. **改后必验** — 改代码后跑 `vet`/`test`（或 `cargo test`）；改界面后截图确认。
+
+## 边界
+
+**绝不修改**：
+- `bin/` — 构建产物
+- `tmpdebug/` — 历史调试残留，不提交、不引用
+
+**修改前必须确认**：
+- 改 WLAN 结构体偏移或解析 → 同步更新 Go 版 `parse_windows_test.go` 与 Rust 版 `wifi.rs`，并在真机跑 `scan` 验证
+- 新增或改名命令、标志、退出码 → 同步 `capabilities`、usage 文本与 README
+- 提交或推送 → 先取得用户同意
+
+## 踩坑记录
+
+- `[pit-001]` `go` 不在 PATH 且需要固定缓存目录 — 设置 `GOFLAGS` 与 `GOTOOLCHAIN` 两个环境变量
+- `[pit-002]` 负常量不能直接转 `uintptr` 或 `uint32`（如 `GWL_ID=-12`）— 先赋给 `int32` 变量再转换
+- `[pit-003]` 用 JS 模板字符串写 Go 源码会吞掉反斜杠、把 `\t` 变成制表符 — 用 `String.raw`，或写完跑 `gofmt -w`
+- `[pit-004]` `configui` 的互斥锁不得跨 Win32 调用持有 — `CreateWindow` 会同步回调 `wndProc` 再取同一把锁
+- `[pit-005]` 全局标志必须能放在子命令之前 — `--json status` 与 `status --json` 等价，由 `splitGlobals` 保证
+- `[pit-006]` Go 的 map 取缺失键返回零值，Rust 会 panic — 移植时凡是用下标访问 map 的地方都要改成 `get`
+- `[pit-007]` 探测器的 `block_on` 不能在另一个 tokio 运行时线程里调用 — 守护循环用阻塞的 `recv_timeout`，不用异步运行时
+- `[pit-008]` MinGW 链接器导出 cdylib 时会撞上 `export ordinal too large` — 桌面端只留 `rlib`

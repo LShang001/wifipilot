@@ -1,0 +1,500 @@
+//! 应用状态：把无线层、探测、策略、日志接起来，并跑守护循环。
+//!
+//! 线程模型：策略控制器不是线程安全的，所以整个进程里只有守护线程会调用
+//! `tick`。命令线程通过 channel 请求一次评估，事件通过另一个 channel 汇总后
+//! 写日志并广播给前端。
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use tauri::{AppHandle, Emitter};
+
+use crate::config;
+use crate::logx::Logger;
+use crate::netif;
+use crate::policy::{self, Action, Controller, Decision, Event, Health, Sample, State};
+use crate::probe::{EndpointResult, Prober};
+use crate::wifi::{AdapterInfo, Connection, Windows};
+
+/// 前端监听的事件名。
+pub const STREAM_EVENT: &str = "wifipilot://stream";
+
+/// 内存里保留多少条策略事件与采样点。
+const MAX_EVENTS: usize = 500;
+const MAX_SAMPLES: usize = 360;
+/// 连续多少次健康评估后把间隔翻倍。
+const ADAPTIVE_HEALTHY_TICKS: u32 = 30;
+
+// ------------------------------------------------------------ 平台适配 ---
+
+struct PlatformInner {
+    wifi: Windows,
+    prober: Mutex<Arc<Prober>>,
+    source_ip: Mutex<String>,
+    cfg: Mutex<config::File>,
+}
+
+/// 策略层看到的「平台」：读状态、探测、切换、开射频。
+#[derive(Clone)]
+pub struct Platform {
+    inner: Arc<PlatformInner>,
+}
+
+impl Platform {
+    pub fn new(cfg: config::File) -> Result<Platform, String> {
+        cfg.validate()?;
+        let wifi = Windows::new(&cfg.interface);
+        let prober = Prober::new(cfg.probe_options())?;
+        Ok(Platform {
+            inner: Arc::new(PlatformInner {
+                wifi,
+                prober: Mutex::new(Arc::new(prober)),
+                source_ip: Mutex::new(String::new()),
+                cfg: Mutex::new(cfg),
+            }),
+        })
+    }
+
+    pub fn wifi(&self) -> &Windows {
+        &self.inner.wifi
+    }
+
+    pub fn config(&self) -> config::File {
+        self.inner.cfg.lock().unwrap().clone()
+    }
+
+    /// 换配置：策略参数与探测器立即生效，无线网卡匹配需要重启。
+    pub fn set_config(&self, cfg: config::File) -> Result<(), String> {
+        cfg.validate()?;
+        let prober = Prober::new(cfg.probe_options())?;
+        *self.inner.prober.lock().unwrap() = Arc::new(prober);
+        *self.inner.cfg.lock().unwrap() = cfg;
+        Ok(())
+    }
+
+    /// 取 WiFi 网卡的 IPv4 地址，用来绑定探测的源地址。
+    pub fn refresh_source_ip(&self) -> String {
+        let ip = self.compute_source_ip();
+        let mut guard = self.inner.source_ip.lock().unwrap();
+        if *guard != ip {
+            *guard = ip.clone();
+        }
+        ip
+    }
+
+    pub fn source_ip(&self) -> String {
+        self.inner.source_ip.lock().unwrap().clone()
+    }
+
+    fn compute_source_ip(&self) -> String {
+        let want = self.inner.cfg.lock().unwrap().interface.to_lowercase();
+        let Ok(adapters) = self.inner.wifi.adapters() else {
+            return String::new();
+        };
+        for ad in adapters {
+            if !want.is_empty() && !ad.description.to_lowercase().contains(&want) {
+                continue;
+            }
+            let Some(na) = netif::find_by_guid(&ad.guid) else {
+                continue;
+            };
+            for ip in na.ipv4 {
+                if !ip.starts_with("169.254.") {
+                    return ip;
+                }
+            }
+        }
+        String::new()
+    }
+
+    pub fn prober(&self) -> Arc<Prober> {
+        self.inner.prober.lock().unwrap().clone()
+    }
+
+    /// 逐端点探测，诊断页用。
+    pub fn probe_endpoints(&self) -> Vec<EndpointResult> {
+        let ip = self.refresh_source_ip();
+        self.prober().probe_endpoints_sync(&ip)
+    }
+
+    pub fn matches_hotspot(&self, ssid: &str) -> bool {
+        matches_any(ssid, &self.inner.cfg.lock().unwrap().hotspot_patterns)
+    }
+
+    pub fn matches_metered(&self, ssid: &str) -> bool {
+        matches_any(ssid, &self.inner.cfg.lock().unwrap().metered)
+    }
+}
+
+fn matches_any(ssid: &str, patterns: &[String]) -> bool {
+    let lower = ssid.to_lowercase();
+    patterns.iter().any(|p| !p.is_empty() && lower.contains(&p.to_lowercase()))
+}
+
+impl policy::Reader for Platform {
+    fn read(&self) -> Result<State, String> {
+        // 射频状态读不到就当它是开的，让扫描去暴露真正的问题。
+        let radio_on = self.inner.wifi.radio_on().unwrap_or(true);
+        let scan = self.inner.wifi.scan()?;
+        let cur = self.inner.wifi.current().unwrap_or_default();
+
+        let mut st = State {
+            radio_on,
+            current: cur.ssid.clone(),
+            visible: scan.visible,
+            networks: Vec::with_capacity(scan.networks.len()),
+        };
+        for mut n in scan.networks {
+            n.hotspot = self.matches_hotspot(&n.ssid);
+            n.metered = self.matches_metered(&n.ssid);
+            if n.connected && st.current.is_empty() {
+                st.current = n.ssid.clone();
+            }
+            st.networks.push(n);
+        }
+        Ok(st)
+    }
+}
+
+impl policy::Prober for Platform {
+    fn probe(&self) -> Sample {
+        let ip = self.refresh_source_ip();
+        self.prober().probe_sync(&ip)
+    }
+}
+
+impl policy::Switcher for Platform {
+    fn switch(&self, ssid: &str) -> Result<(), String> {
+        self.inner.wifi.connect(ssid)
+    }
+}
+
+impl policy::Radio for Platform {
+    fn turn_on(&self) -> Result<(), String> {
+        self.inner.wifi.turn_on()
+    }
+}
+
+// ------------------------------------------------------------ 共享状态 ---
+
+/// 一次采样的历史点，仪表盘画延迟曲线与健康时间线用。
+#[derive(Debug, Clone, Serialize)]
+pub struct SamplePoint {
+    pub t: i64,
+    pub ssid: String,
+    pub health: Health,
+    pub latency_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DaemonState {
+    pub running: bool,
+    pub dry_run: bool,
+    pub base_interval_ms: u64,
+    pub interval_ms: u64,
+    pub healthy_streak: u32,
+    pub last_decision: Option<Decision>,
+    pub last_tick_ms: Option<i64>,
+}
+
+pub enum Ctl {
+    Tick,
+    Stop,
+}
+
+pub struct Shared {
+    pub app: AppHandle,
+    pub platform: Platform,
+    pub ctl: Mutex<Controller>,
+    pub log: Arc<Logger>,
+    pub cfg_path: PathBuf,
+    pub daemon: Mutex<DaemonState>,
+    pub events: Mutex<VecDeque<Event>>,
+    pub samples: Mutex<VecDeque<SamplePoint>>,
+    pub ctl_tx: mpsc::Sender<Ctl>,
+    pub started_ms: i64,
+}
+
+fn emit(app: &AppHandle, event: &str, data: serde_json::Value) {
+    let _ = app.emit(STREAM_EVENT, serde_json::json!({ "event": event, "data": data }));
+}
+
+/// 值得弹通知的事件：切换、验证失败、回切退回与错误。
+fn notify_for(app: &AppHandle, e: &Event) {
+    let title = match e.kind.as_str() {
+        "switch" => "正在切换网络",
+        "verified" => "网络已恢复",
+        "verify" => "切换后仍然没网",
+        "failback" => "回切到首选网络",
+        "revert" => "回切失败，已退回",
+        "error" => "WiFiPilot 出错",
+        _ => return,
+    };
+    let _ = tauri_plugin_notification::NotificationExt::notification(app)
+        .builder()
+        .title(title)
+        .body(&e.message)
+        .show();
+}
+
+impl Shared {
+    /// 构造共享状态并接好事件与守护线程。
+    pub fn start(app: AppHandle, cfg_path: PathBuf) -> Result<Arc<Shared>, String> {
+        let cfg = config::File::load(&cfg_path)?;
+        let platform = Platform::new(cfg.clone())?;
+        let log = Arc::new(Logger::new(Some(cfg.log_path()))?);
+
+        let (ev_tx, ev_rx) = mpsc::channel::<Event>();
+        let emit_fn: Box<dyn Fn(&Event) + Send> = Box::new(move |e| {
+            let _ = ev_tx.send(e.clone());
+        });
+
+        let ctl = Controller::new(
+            cfg.policy(),
+            Box::new(platform.clone()),
+            Box::new(platform.clone()),
+            Box::new(platform.clone()),
+            Some(Box::new(platform.clone())),
+            Box::new(policy::SystemClock),
+            Some(emit_fn),
+        );
+
+        let (ctl_tx, ctl_rx) = mpsc::channel::<Ctl>();
+        let base = cfg.policy().check_interval;
+
+        let shared = Arc::new(Shared {
+            app,
+            platform,
+            ctl: Mutex::new(ctl),
+            log,
+            cfg_path,
+            daemon: Mutex::new(DaemonState {
+                running: true,
+                dry_run: false,
+                base_interval_ms: base.as_millis() as u64,
+                interval_ms: base.as_millis() as u64,
+                healthy_streak: 0,
+                last_decision: None,
+                last_tick_ms: None,
+            }),
+            events: Mutex::new(VecDeque::new()),
+            samples: Mutex::new(VecDeque::new()),
+            ctl_tx,
+            started_ms: chrono::Utc::now().timestamp_millis(),
+        });
+
+        // 事件汇总线程：写日志、存内存历史、广播给前端。
+        {
+            let s = shared.clone();
+            std::thread::Builder::new()
+                .name("wifipilot-events".into())
+                .spawn(move || {
+                    while let Ok(e) = ev_rx.recv() {
+                        s.log.event(&e);
+                        notify_for(&s.app, &e);
+                        {
+                            let mut guard = s.events.lock().unwrap();
+                            guard.push_back(e.clone());
+                            while guard.len() > MAX_EVENTS {
+                                guard.pop_front();
+                            }
+                        }
+                        emit(&s.app, "policy_event", serde_json::to_value(&e).unwrap_or_default());
+                    }
+                })
+                .map_err(|e| format!("启动事件线程失败：{e}"))?;
+        }
+
+        spawn_daemon(shared.clone(), ctl_rx);
+        Ok(shared)
+    }
+
+    pub fn request_tick(&self) {
+        let _ = self.ctl_tx.send(Ctl::Tick);
+    }
+
+    /// 停止守护线程并关闭日志。退出前调用。
+    pub fn shutdown(&self) {
+        let _ = self.ctl_tx.send(Ctl::Stop);
+        self.log.close();
+    }
+
+    /// 立刻评估一次。apply 为假时只报告不切换。
+    pub fn evaluate(&self, apply: bool) -> Decision {
+        let dec = {
+            let mut ctl = self.ctl.lock().unwrap();
+            ctl.tick(!apply)
+        };
+        self.record_decision(&dec);
+        dec
+    }
+
+    /// 记一次采样并广播 tick 结果。
+    fn record_decision(&self, dec: &Decision) {
+        let now = chrono::Utc::now().timestamp_millis();
+        if let Some(sample) = &dec.sample {
+            let ssid = self.ctl.lock().unwrap().status().current;
+            let mut guard = self.samples.lock().unwrap();
+            guard.push_back(SamplePoint {
+                t: now,
+                ssid,
+                health: sample.health,
+                latency_ms: sample.latency_ms,
+            });
+            while guard.len() > MAX_SAMPLES {
+                guard.pop_front();
+            }
+        }
+        {
+            let mut d = self.daemon.lock().unwrap();
+            d.last_decision = Some(dec.clone());
+            d.last_tick_ms = Some(now);
+        }
+        let health = dec.sample.as_ref().map(|s| s.health).unwrap_or(Health::Unknown);
+        crate::tray::set_health(&self.app, health);
+        emit(&self.app, "tick", self.tick_payload(dec));
+    }
+
+    fn tick_payload(&self, dec: &Decision) -> serde_json::Value {
+        let status = self.ctl.lock().unwrap().status();
+        let d = self.daemon.lock().unwrap().clone();
+        serde_json::json!({
+            "decision": dec,
+            "status": status,
+            "daemon": d,
+        })
+    }
+
+    /// 守护线程的间隔调整：连续健康且没有任何动作时把间隔翻倍，
+    /// 其它情况立刻回到配置间隔，保证故障在两次评估内被发现。
+    fn step_interval(&self, dec: &Decision) {
+        let mut d = self.daemon.lock().unwrap();
+        if dec.action != Action::None || dec.sample.as_ref().map(|s| s.health) != Some(Health::Healthy) {
+            d.healthy_streak = 0;
+            d.interval_ms = d.base_interval_ms;
+            return;
+        }
+        d.healthy_streak += 1;
+        if d.healthy_streak >= ADAPTIVE_HEALTHY_TICKS {
+            d.interval_ms = d.base_interval_ms * 2;
+        }
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let status = self.ctl.lock().unwrap().status();
+        let daemon = self.daemon.lock().unwrap().clone();
+        let samples: Vec<SamplePoint> = self.samples.lock().unwrap().iter().cloned().collect();
+        let events: Vec<Event> = self.events.lock().unwrap().iter().cloned().collect();
+        // 当前连接只做一次轻量查询，不触发扫描。
+        let connection = self.platform.wifi().current().unwrap_or_default();
+        let radio_on = self.platform.wifi().radio_on().unwrap_or(true);
+        serde_json::json!({
+            "status": status,
+            "daemon": daemon,
+            "samples": samples,
+            "events": events,
+            "config": self.platform.config(),
+            "config_path": self.cfg_path.display().to_string(),
+            "log_path": self.log.path().map(|p| p.display().to_string()),
+            "source_ip": self.platform.source_ip(),
+            "connection": connection,
+            "radio_on": radio_on,
+            "tunnel_up": netif::any_tunnel_up(),
+            "uptime_ms": chrono::Utc::now().timestamp_millis() - self.started_ms,
+        })
+    }
+
+    /// 当前连接加一次探测，供仪表盘顶部卡片用。
+    pub fn status_now(&self) -> serde_json::Value {
+        let radio = self.platform.wifi().radio_on().unwrap_or(true);
+        let conn: Connection = self.platform.wifi().current().unwrap_or_default();
+        let ip = self.platform.refresh_source_ip();
+        let sample = self.platform.prober().probe_sync(&ip);
+        serde_json::json!({
+            "radio_on": radio,
+            "connection": conn,
+            "sample": sample,
+            "source_ip": ip,
+            "tunnel_up": netif::any_tunnel_up(),
+        })
+    }
+
+    pub fn scan_now(&self) -> Result<serde_json::Value, String> {
+        let st = policy::Reader::read(&self.platform)?;
+        Ok(serde_json::json!({
+            "radio_on": st.radio_on,
+            "current": st.current,
+            "visible": st.visible,
+            "networks": st.networks,
+        }))
+    }
+
+    pub fn rank_now(&self) -> Result<serde_json::Value, String> {
+        let st = policy::Reader::read(&self.platform)?;
+        let now = chrono::Utc::now().timestamp_millis();
+        let cands = self.ctl.lock().unwrap().rank_public(&st, now);
+        Ok(serde_json::json!({
+            "current": st.current,
+            "candidates": cands,
+        }))
+    }
+
+    pub fn adapters(&self) -> Vec<AdapterInfo> {
+        self.platform.wifi().adapters().unwrap_or_default()
+    }
+}
+
+// ------------------------------------------------------------ 守护循环 ---
+
+/// 守护线程故意不用 tokio 运行时：探测器内部会 `block_on` 自己的运行时，
+/// 在另一个运行时的线程里调用会 panic。这里用阻塞的 recv_timeout 等间隔。
+fn spawn_daemon(shared: Arc<Shared>, rx: mpsc::Receiver<Ctl>) {
+    let _ = std::thread::Builder::new()
+        .name("wifipilot-daemon".into())
+        .spawn(move || {
+            let mut wait = Duration::from_millis(shared.daemon.lock().unwrap().interval_ms.max(1000));
+            loop {
+                match rx.recv_timeout(wait) {
+                    Ok(Ctl::Tick) => run_tick(&shared),
+                    Ok(Ctl::Stop) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        run_tick(&shared);
+                        wait = Duration::from_millis(
+                            shared.daemon.lock().unwrap().interval_ms.max(1000),
+                        );
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+}
+
+fn run_tick(shared: &Shared) {
+    let (running, dry_run) = {
+        let d = shared.daemon.lock().unwrap();
+        (d.running, d.dry_run)
+    };
+    if !running {
+        return;
+    }
+    let dec = shared.evaluate(!dry_run);
+    shared.step_interval(&dec);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_any_is_case_insensitive_substring() {
+        let patterns = vec!["iPhone".to_string(), "热点".to_string()];
+        assert!(matches_any("My iPhone 15", &patterns));
+        assert!(matches_any("我的热点", &patterns));
+        assert!(!matches_any("HomeWiFi", &patterns));
+        assert!(!matches_any("HomeWiFi", &[]));
+    }
+}
