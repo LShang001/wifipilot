@@ -30,13 +30,13 @@ jobs:
       WIFIPILOT_SIGN_TIMESTAMP_URL: ${{ secrets.WIFIPILOT_SIGN_TIMESTAMP_URL }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@v6
         with:
           version: 12.26.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
@@ -51,9 +51,10 @@ jobs:
         with:
           workspaces: desktop/src-tauri
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+          cache: false   # 零外部依赖没有 go.sum，默认的缓存步骤会报找不到
 
       - name: tag 必须和 tauri.conf.json 的版本一致
         shell: pwsh
@@ -101,7 +102,7 @@ jobs:
 
       # 先出草稿 Release，产物验过再在页面上点 Publish。
       - name: 桌面版打包
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
