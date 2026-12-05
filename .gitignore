@@ -6,3 +6,6 @@
 /tmpdebug/
 /*.png
 *.log
+
+# 本机环境与工具配置说明，只在本地读取，不进版本控制
+/LOCAL_ENV.md
