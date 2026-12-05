@@ -114,6 +114,9 @@ pub struct Network {
     pub connected: bool,
     pub hotspot: bool,
     pub metered: bool,
+    /// 本月用量是否已经超出用户给它设的流量限额。
+    #[serde(default)]
+    pub over_quota: bool,
 }
 
 /// 无线层的一次快照。
@@ -947,6 +950,9 @@ impl Controller {
             } else if self.cfg.exclude_metered && n.metered {
                 s.eligible = false;
                 s.why = "已排除计费网络".into();
+            } else if n.over_quota {
+                s.eligible = false;
+                s.why = "本月流量已超出限额".into();
             }
             if s.eligible {
                 if let Some(stat) = self.stats.get(&normalize(&n.ssid)) {

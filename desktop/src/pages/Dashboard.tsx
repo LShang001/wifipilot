@@ -30,7 +30,7 @@ import {
   type Health,
   type Snapshot,
 } from "@/lib/api";
-import { ago, clockTime, cn, duration, rate, signalLabel } from "@/lib/utils";
+import { ago, bytes, clockTime, cn, duration, rate, signalLabel } from "@/lib/utils";
 import {
   Badge,
   Button,
@@ -450,6 +450,51 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
                 ))
             )}
           </div>
+        </Card>
+      </div>
+
+      {/* 流量 */}
+      <div>
+        <SectionTitle hint="按网卡字节计数折算">流量</SectionTitle>
+        <Card className="p-5">
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-3">
+            <Metric label="今日" value={bytes(snapshot.traffic.today_bytes)} sub="所有网络合计" />
+            <Metric label="本月" value={bytes(snapshot.traffic.month_bytes)} sub="按自然月统计" />
+            <Metric
+              label="当前网络本月"
+              value={bytes(
+                snapshot.traffic.by_ssid.find((r) => r.ssid === current)?.month_bytes ?? 0,
+              )}
+              sub={current}
+            />
+          </div>
+
+          {config.traffic_quotas.map((q) => {
+            const used = snapshot.traffic.by_ssid.find((r) => r.ssid === q.ssid)?.month_bytes ?? 0;
+            const limit = q.monthly_gb * 1e9;
+            if (limit <= 0) return null;
+            const ratio = used / limit;
+            const over = ratio >= 1;
+            return (
+              <div key={q.ssid} className="mt-4 space-y-1.5">
+                <div className="flex items-center justify-between gap-3 text-xs">
+                  <span className="truncate font-medium">{q.ssid}</span>
+                  <span className="shrink-0 tabular-nums text-zinc-500 dark:text-zinc-400">
+                    {bytes(used)} / {q.monthly_gb} GB
+                  </span>
+                </div>
+                <div className="h-1.5 overflow-hidden rounded-full bg-zinc-200/70 dark:bg-zinc-800">
+                  <div
+                    className={cn(
+                      "h-full rounded-full",
+                      over ? "bg-rose-500" : ratio >= 0.8 ? "bg-amber-500" : "bg-emerald-500",
+                    )}
+                    style={{ width: `${Math.min(100, ratio * 100)}%` }}
+                  />
+                </div>
+              </div>
+            );
+          })}
         </Card>
       </div>
 

@@ -201,3 +201,16 @@ pub fn probe_settings(state: S) -> serde_json::Value {
         "endpoints": cfg.probes,
     })
 }
+
+/// 清空流量统计并落盘。限额提醒记录也一并清掉。
+#[tauri::command]
+pub async fn traffic_reset(state: S<'_>) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let mut usage = shared.platform.usage().lock().unwrap();
+        *usage = crate::usage::Usage::default();
+        usage.save(shared.platform.usage_path())?;
+        Ok(serde_json::json!({ "reset": true }))
+    })
+    .await?
+}

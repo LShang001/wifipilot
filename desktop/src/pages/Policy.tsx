@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Plus, RotateCcw, Save, Trash2 } from "lucide-react";
 
-import { api, type ConfigFile, type NetworkPolicy, type Snapshot } from "@/lib/api";
+import { api, type ConfigFile, type NetworkPolicy, type NetworkQuota, type Snapshot } from "@/lib/api";
 import {
   Badge,
   Button,
@@ -76,6 +76,17 @@ export default function Policy({ snapshot, onRefresh }: Props) {
 
   const removeNetwork = (i: number) =>
     set("networks", draft.networks.filter((_, idx) => idx !== i));
+
+  const addQuota = () =>
+    set("traffic_quotas", [...draft.traffic_quotas, { ssid: "", monthly_gb: 10 }]);
+
+  const updateQuota = (i: number, patch: Partial<NetworkQuota>) => {
+    const next = draft.traffic_quotas.map((q, idx) => (idx === i ? { ...q, ...patch } : q));
+    set("traffic_quotas", next);
+  };
+
+  const removeQuota = (i: number) =>
+    set("traffic_quotas", draft.traffic_quotas.filter((_, idx) => idx !== i));
 
   return (
     <div className="space-y-5">
@@ -232,6 +243,55 @@ export default function Policy({ snapshot, onRefresh }: Props) {
                     onClick={() => removeNetwork(i)}
                     aria-label="删除"
                   >
+                    <Trash2 className="size-4 text-zinc-400" />
+                  </Button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      {/* 流量限额 */}
+      <Card>
+        <CardHeader
+          title="流量限额"
+          description="给有月限额的设备（随身 WiFi、流量卡）设上限。达到 80% 与 100% 各提醒一次；本月已超额的网络不会被自动选为候选。"
+          action={
+            <Button size="sm" variant="secondary" onClick={addQuota}>
+              <Plus className="size-3.5" />
+              添加
+            </Button>
+          }
+        />
+        <div className="px-5 pb-5">
+          {draft.traffic_quotas.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-zinc-200 px-4 py-6 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
+              没有设限额，流量只统计不提醒。
+            </div>
+          ) : (
+            <div className="space-y-2">
+              <div className="grid grid-cols-[1fr_120px_36px] gap-3 px-1 text-[11px] font-medium tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
+                <span>网络名称</span>
+                <span>每月限额（GB）</span>
+                <span />
+              </div>
+              {draft.traffic_quotas.map((q, i) => (
+                <div key={i} className="grid grid-cols-[1fr_120px_36px] items-center gap-3">
+                  <Input
+                    value={q.ssid}
+                    placeholder="SSID"
+                    onChange={(e) => updateQuota(i, { ssid: e.target.value })}
+                  />
+                  <Input
+                    type="number"
+                    min={0}
+                    step={0.5}
+                    value={q.monthly_gb}
+                    onChange={(e) => updateQuota(i, { monthly_gb: Number(e.target.value) || 0 })}
+                    className="text-right tabular-nums"
+                  />
+                  <Button size="sm" variant="ghost" onClick={() => removeQuota(i)} aria-label="删除">
                     <Trash2 className="size-4 text-zinc-400" />
                   </Button>
                 </div>

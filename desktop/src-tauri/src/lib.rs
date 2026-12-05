@@ -7,7 +7,9 @@ pub mod netif;
 pub mod policy;
 pub mod probe;
 pub mod state;
+pub mod traffic;
 pub mod tray;
+pub mod usage;
 pub mod wifi;
 
 use tauri::Manager;
@@ -48,6 +50,7 @@ pub fn run() {
             commands::history,
             commands::diag,
             commands::probe_settings,
+            commands::traffic_reset,
         ])
         .run(tauri::generate_context!())
         .expect("启动 WiFiPilot 失败");

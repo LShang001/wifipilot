@@ -136,6 +136,31 @@ export interface ConfigFile {
   probes: Endpoint[];
   probe_timeout_sec: number;
   log_path: string;
+  traffic_quotas: NetworkQuota[];
+}
+
+export interface NetworkQuota {
+  ssid: string;
+  monthly_gb: number;
+}
+
+export interface TrafficSsid {
+  ssid: string;
+  total_bytes: number;
+  month_bytes: number;
+  quota_gb: number | null;
+}
+
+export interface TrafficDay {
+  day: string;
+  bytes: number;
+}
+
+export interface Traffic {
+  today_bytes: number;
+  month_bytes: number;
+  by_ssid: TrafficSsid[];
+  days: TrafficDay[];
 }
 
 export interface Snapshot {
@@ -150,6 +175,7 @@ export interface Snapshot {
   connection: Connection;
   radio_on: boolean;
   tunnel_up: boolean;
+  traffic: Traffic;
   uptime_ms: number;
 }
 
@@ -234,6 +260,7 @@ export const api = {
   diag: () => invoke<Diag>("diag"),
   probeSettings: () =>
     invoke<{ timeout_ms: number; slow_latency_ms: number; endpoints: Endpoint[] }>("probe_settings"),
+  trafficReset: () => invoke<{ reset: boolean }>("traffic_reset"),
 };
 
 // ------------------------------------------------------------ 显示映射 ---

@@ -136,6 +136,7 @@ fn net(ssid: &str, signal: i32, band: Band, saved: bool) -> Network {
         connected: false,
         hotspot: false,
         metered: false,
+        over_quota: false,
     }
 }
 
@@ -688,6 +689,20 @@ fn events_are_emitted_for_switch_and_verify() {
     let kinds = h.kinds();
     assert!(kinds.contains(&"switch".to_string()));
     assert!(kinds.contains(&"verified".to_string()));
+}
+
+#[test]
+fn over_quota_network_is_not_a_candidate() {
+    let cfg = Config::default();
+    let h = new_harness(cfg, state("A", vec![net("A", 90, Band::Ghz5, true)]));
+    h.wifi.0.lock().unwrap().state.networks.push(Network {
+        over_quota: true,
+        ..net("Phone", 95, Band::Ghz5, true)
+    });
+    let cands = h.c.rank_public(&h.wifi.state(), h.now());
+    let phone = cands.iter().find(|s| s.ssid == "Phone").unwrap();
+    assert!(!phone.eligible);
+    assert!(phone.why.contains("限额"), "实际：{}", phone.why);
 }
 
 #[test]

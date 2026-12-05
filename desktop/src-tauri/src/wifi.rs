@@ -411,6 +411,7 @@ impl Windows {
                                             connected,
                                             hotspot: false,
                                             metered: false,
+                                            over_quota: false,
                                         },
                                     );
                                     order.push(ssid);
@@ -577,6 +578,7 @@ impl Windows {
                 band: Band::Unknown,
                 hotspot: false,
                 metered: false,
+                over_quota: false,
             })
             .collect())
     }

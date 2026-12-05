@@ -51,3 +51,12 @@ export function signalLabel(signal: number): string {
   if (signal > 0) return "较弱";
   return "未知";
 }
+
+/** 字节数 → 友好文本 */
+export function bytes(n: number): string {
+  if (!n) return "0 B";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
+  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+}

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  Gauge,
   History,
   LayoutDashboard,
   Moon,
@@ -23,14 +24,16 @@ import Dashboard from "@/pages/Dashboard";
 import Networks from "@/pages/Networks";
 import Events from "@/pages/Events";
 import Policy from "@/pages/Policy";
+import Traffic from "@/pages/Traffic";
 import Probes from "@/pages/Probes";
 import SettingsPage from "@/pages/Settings";
 
-type Page = "dashboard" | "networks" | "events" | "policy" | "probes" | "settings";
+type Page = "dashboard" | "networks" | "traffic" | "events" | "policy" | "probes" | "settings";
 
 const nav: { id: Page; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "dashboard", label: "概览", icon: LayoutDashboard },
   { id: "networks", label: "网络", icon: Wifi },
+  { id: "traffic", label: "流量", icon: Gauge },
   { id: "events", label: "事件", icon: History },
   { id: "policy", label: "策略", icon: SlidersHorizontal },
   { id: "probes", label: "探测", icon: Radar },
@@ -40,6 +43,7 @@ const nav: { id: Page; label: string; icon: typeof LayoutDashboard }[] = [
 const pageTitle: Record<Page, { title: string; hint: string }> = {
   dashboard: { title: "概览", hint: "当前连接、实时健康与最近决策" },
   networks: { title: "网络", hint: "附近网络、候选打分与手动切换" },
+  traffic: { title: "流量", hint: "本月用了多少、限额还剩多少" },
   events: { title: "事件", hint: "策略引擎的每一次动作" },
   policy: { title: "策略", hint: "什么时候判定该换网、换到哪个" },
   probes: { title: "探测", hint: "连通性怎么判、每个端点当前表现" },
@@ -146,6 +150,8 @@ export default function App() {
         return <Dashboard snapshot={snapshot} onRefresh={refresh} />;
       case "networks":
         return <Networks snapshot={snapshot} onRefresh={refresh} />;
+      case "traffic":
+        return <Traffic snapshot={snapshot} onRefresh={refresh} />;
       case "events":
         return <Events snapshot={snapshot} />;
       case "policy":

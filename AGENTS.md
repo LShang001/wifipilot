@@ -52,6 +52,8 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 | `internal/mcp/` | stdio 上的 MCP 服务；工具清单在 `main.go` 的 `mcpTools()`，写工具靠 `--allow-write` 暴露 |
 | `desktop/src-tauri/src/policy/` | Rust 版策略内核，`tests.rs` 与 Go 版 `policy_test.go` 场景一一对应 |
 | `desktop/src-tauri/src/wifi.rs` | wlanapi 手写 FFI，偏移常量与双布局校验都在这里 |
+| `desktop/src-tauri/src/traffic.rs` | 网卡字节计数（GetIfTable2），按接口 GUID 精确匹配 |
+| `desktop/src-tauri/src/usage.rs` | 流量按网络、按日、按月累计与限额判定 |
 | `desktop/src-tauri/src/state.rs` | 守护循环、事件广播与命令之间的接线 |
 
 ## 原则

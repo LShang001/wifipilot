@@ -62,6 +62,18 @@ pub struct File {
     pub probe_timeout_sec: i32,
     #[serde(default)]
     pub log_path: String,
+    /// 每个网络每月的流量限额。留空表示不限制。
+    #[serde(default)]
+    pub traffic_quotas: Vec<NetworkQuota>,
+}
+
+/// 某个网络的月流量限额。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkQuota {
+    pub ssid: String,
+    /// 每月限额，单位 GB。0 表示不限制这个网络。
+    #[serde(default)]
+    pub monthly_gb: f64,
 }
 
 fn d_check_interval() -> i32 { 10 }
@@ -120,6 +132,7 @@ impl Default for File {
             probes: d_probes(),
             probe_timeout_sec: d_probe_timeout(),
             log_path: String::new(),
+            traffic_quotas: Vec::new(),
         }
     }
 }
@@ -202,7 +215,28 @@ impl File {
                 return Err("探测端点地址不能为空".into());
             }
         }
+        let mut seen: std::collections::HashMap<String, ()> = std::collections::HashMap::new();
+        for q in &self.traffic_quotas {
+            if q.ssid.is_empty() {
+                return Err("流量限额的网络名称不能为空".into());
+            }
+            if q.monthly_gb < 0.0 {
+                return Err(format!("网络 {} 的流量限额不能为负", q.ssid));
+            }
+            if seen.insert(q.ssid.to_lowercase(), ()).is_some() {
+                return Err(format!("网络 {} 的流量限额重复", q.ssid));
+            }
+        }
         self.policy().validate()
+    }
+
+    /// 某个网络设的月流量限额（GB）。没设返回 None。
+    pub fn quota_gb(&self, ssid: &str) -> Option<f64> {
+        self.traffic_quotas
+            .iter()
+            .find(|q| q.ssid.eq_ignore_ascii_case(ssid) || q.ssid == ssid)
+            .map(|q| q.monthly_gb)
+            .filter(|gb| *gb > 0.0)
     }
 
     pub fn probe_options(&self) -> probe::Options {
@@ -282,6 +316,34 @@ mod tests {
 
         let mut f = File::default();
         f.probes = vec![Endpoint { url: String::new(), status: 0, body: String::new() }];
+        assert!(f.validate().is_err());
+    }
+
+    #[test]
+    fn quota_lookup_is_case_insensitive_and_skips_zero() {
+        let mut f = File::default();
+        f.traffic_quotas = vec![
+            NetworkQuota { ssid: "Home".into(), monthly_gb: 20.0 },
+            NetworkQuota { ssid: "Backup".into(), monthly_gb: 0.0 },
+        ];
+        assert_eq!(f.quota_gb("home"), Some(20.0));
+        assert_eq!(f.quota_gb("Home"), Some(20.0));
+        // 限额写 0 等于不限制。
+        assert_eq!(f.quota_gb("Backup"), None);
+        assert_eq!(f.quota_gb("Other"), None);
+    }
+
+    #[test]
+    fn negative_and_duplicate_quotas_are_rejected() {
+        let mut f = File::default();
+        f.traffic_quotas = vec![NetworkQuota { ssid: "Home".into(), monthly_gb: -1.0 }];
+        assert!(f.validate().is_err());
+
+        let mut f = File::default();
+        f.traffic_quotas = vec![
+            NetworkQuota { ssid: "Home".into(), monthly_gb: 10.0 },
+            NetworkQuota { ssid: "home".into(), monthly_gb: 20.0 },
+        ];
         assert!(f.validate().is_err());
     }
 }

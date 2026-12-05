@@ -18,6 +18,8 @@ use crate::logx::Logger;
 use crate::netif;
 use crate::policy::{self, Action, Controller, Decision, Event, Health, Sample, State};
 use crate::probe::{EndpointResult, Prober};
+use crate::traffic;
+use crate::usage::Usage;
 use crate::wifi::{AdapterInfo, Connection, Windows};
 
 /// 前端监听的事件名。
@@ -28,6 +30,8 @@ const MAX_EVENTS: usize = 500;
 const MAX_SAMPLES: usize = 360;
 /// 连续多少次健康评估后把间隔翻倍。
 const ADAPTIVE_HEALTHY_TICKS: u32 = 30;
+/// 每多少次采样把流量统计落一次盘。
+const USAGE_FLUSH_EVERY: u32 = 30;
 
 // ------------------------------------------------------------ 平台适配 ---
 
@@ -36,6 +40,8 @@ struct PlatformInner {
     prober: Mutex<Arc<Prober>>,
     source_ip: Mutex<String>,
     cfg: Mutex<config::File>,
+    usage: Mutex<Usage>,
+    usage_path: PathBuf,
 }
 
 /// 策略层看到的「平台」：读状态、探测、切换、开射频。
@@ -45,16 +51,19 @@ pub struct Platform {
 }
 
 impl Platform {
-    pub fn new(cfg: config::File) -> Result<Platform, String> {
+    pub fn new(cfg: config::File, usage_path: PathBuf) -> Result<Platform, String> {
         cfg.validate()?;
         let wifi = Windows::new(&cfg.interface);
         let prober = Prober::new(cfg.probe_options())?;
+        let usage = Usage::load(&usage_path);
         Ok(Platform {
             inner: Arc::new(PlatformInner {
                 wifi,
                 prober: Mutex::new(Arc::new(prober)),
                 source_ip: Mutex::new(String::new()),
                 cfg: Mutex::new(cfg),
+                usage: Mutex::new(usage),
+                usage_path,
             }),
         })
     }
@@ -65,6 +74,34 @@ impl Platform {
 
     pub fn config(&self) -> config::File {
         self.inner.cfg.lock().unwrap().clone()
+    }
+
+    /// 流量统计的共享句柄，守护线程与命令线程都通过它读写。
+    pub fn usage(&self) -> &Mutex<Usage> {
+        &self.inner.usage
+    }
+
+    pub fn usage_path(&self) -> &PathBuf {
+        &self.inner.usage_path
+    }
+
+    /// 当前无线网卡的接口 GUID，流量计数按它精确匹配。
+    pub fn wireless_guid(&self) -> Option<String> {
+        let want = self.inner.cfg.lock().unwrap().interface.to_lowercase();
+        let adapters = self.inner.wifi.adapters().ok()?;
+        adapters
+            .into_iter()
+            .find(|ad| want.is_empty() || ad.description.to_lowercase().contains(&want))
+            .map(|ad| ad.guid)
+    }
+
+    /// 某个网络本月用量是否已经超出给它设的限额。
+    pub fn is_over_quota(&self, ssid: &str, now_ms: i64) -> bool {
+        let Some(gb) = self.inner.cfg.lock().unwrap().quota_gb(ssid) else {
+            return false;
+        };
+        let usage = self.inner.usage.lock().unwrap();
+        usage.quota_ratio(ssid, gb, now_ms).map(|r| r >= 1.0).unwrap_or(false)
     }
 
     /// 换配置：策略参数与探测器立即生效，无线网卡匹配需要重启。
@@ -148,9 +185,11 @@ impl policy::Reader for Platform {
             visible: scan.visible,
             networks: Vec::with_capacity(scan.networks.len()),
         };
+        let now = chrono::Utc::now().timestamp_millis();
         for mut n in scan.networks {
             n.hotspot = self.matches_hotspot(&n.ssid);
             n.metered = self.matches_metered(&n.ssid);
+            n.over_quota = self.is_over_quota(&n.ssid, now);
             if n.connected && st.current.is_empty() {
                 st.current = n.ssid.clone();
             }
@@ -217,6 +256,8 @@ pub struct Shared {
     pub samples: Mutex<VecDeque<SamplePoint>>,
     pub ctl_tx: mpsc::Sender<Ctl>,
     pub started_ms: i64,
+    /// 已经采样了多少次流量，用来决定何时落盘。
+    pub usage_ticks: Mutex<u32>,
 }
 
 fn emit(app: &AppHandle, event: &str, data: serde_json::Value) {
@@ -245,7 +286,12 @@ impl Shared {
     /// 构造共享状态并接好事件与守护线程。
     pub fn start(app: AppHandle, cfg_path: PathBuf) -> Result<Arc<Shared>, String> {
         let cfg = config::File::load(&cfg_path)?;
-        let platform = Platform::new(cfg.clone())?;
+        // 流量统计跟配置放在同一个目录。
+        let usage_path = cfg_path
+            .parent()
+            .map(|p| p.join("traffic.json"))
+            .unwrap_or_else(|| PathBuf::from("traffic.json"));
+        let platform = Platform::new(cfg.clone(), usage_path)?;
         let log = Arc::new(Logger::new(Some(cfg.log_path()))?);
 
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
@@ -285,6 +331,7 @@ impl Shared {
             samples: Mutex::new(VecDeque::new()),
             ctl_tx,
             started_ms: chrono::Utc::now().timestamp_millis(),
+            usage_ticks: Mutex::new(0),
         });
 
         // 事件汇总线程：写日志、存内存历史、广播给前端。
@@ -356,7 +403,113 @@ impl Shared {
         }
         let health = dec.sample.as_ref().map(|s| s.health).unwrap_or(Health::Unknown);
         crate::tray::set_health(&self.app, health);
+
+        // 每次评估顺带采一次流量，归属到当前关联的网络。
+        let ssid = self.ctl.lock().unwrap().status().current;
+        self.sample_traffic(&ssid, now);
+
         emit(&self.app, "tick", self.tick_payload(dec));
+    }
+
+    /// 采一次网卡流量计数，累计到当前网络名下，并检查限额提醒。
+    fn sample_traffic(&self, ssid: &str, now_ms: i64) {
+        let Some(guid) = self.platform.wireless_guid() else {
+            return;
+        };
+        let Ok(counters) = traffic::read_by_guid(&guid) else {
+            return;
+        };
+
+        let quotas = self.platform.config().traffic_quotas;
+        let mut usage = self.platform.usage().lock().unwrap();
+        usage.update(now_ms, ssid, counters);
+
+        // 限额提醒：过 80% 提醒一次，过 100% 再提醒一次，每个网络每月各一次。
+        for q in &quotas {
+            if q.monthly_gb <= 0.0 {
+                continue;
+            }
+            let Some(ratio) = usage.quota_ratio(&q.ssid, q.monthly_gb, now_ms) else {
+                continue;
+            };
+            let level = if ratio >= 1.0 {
+                100
+            } else if ratio >= 0.8 {
+                80
+            } else {
+                continue;
+            };
+            if usage.warned_this_month(&q.ssid, level, now_ms) {
+                continue;
+            }
+            usage.mark_warned(&q.ssid, level, now_ms);
+            let used_gb = usage.month_usage(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
+            let title = if level == 100 {
+                "流量已超出限额"
+            } else {
+                "流量快用完了"
+            };
+            let body = format!(
+                "{} 本月已用 {:.2} GB，限额 {:.1} GB",
+                q.ssid, used_gb, q.monthly_gb
+            );
+            let _ = tauri_plugin_notification::NotificationExt::notification(&self.app)
+                .builder()
+                .title(title)
+                .body(&body)
+                .show();
+        }
+
+        // 每隔一阵落一次盘，避免每次评估都写文件。
+        let mut ticks = self.usage_ticks.lock().unwrap();
+        *ticks += 1;
+        if *ticks % USAGE_FLUSH_EVERY == 0 {
+            usage.prune();
+            if let Err(e) = usage.save(self.platform.usage_path()) {
+                self.log.write(serde_json::json!({
+                    "kind": "traffic_error",
+                    "message": format!("流量统计落盘失败：{e}"),
+                }));
+            }
+        }
+    }
+
+    /// 流量统计的界面数据。
+    fn traffic_payload(&self, now_ms: i64) -> serde_json::Value {
+        let cfg = self.platform.config();
+        let usage = self.platform.usage().lock().unwrap();
+
+        let mut by_ssid: Vec<serde_json::Value> = usage
+            .total_by_ssid
+            .iter()
+            .map(|(ssid, total)| {
+                let month = usage.month_usage(ssid, now_ms);
+                serde_json::json!({
+                    "ssid": ssid,
+                    "total_bytes": total,
+                    "month_bytes": month,
+                    "quota_gb": cfg.quota_gb(ssid),
+                })
+            })
+            .collect();
+        by_ssid.sort_by(|a, b| {
+            b["month_bytes"].as_u64().unwrap_or(0).cmp(&a["month_bytes"].as_u64().unwrap_or(0))
+        });
+
+        let days: Vec<serde_json::Value> = usage
+            .days
+            .iter()
+            .rev()
+            .take(30)
+            .map(|(day, bytes)| serde_json::json!({ "day": day, "bytes": bytes }))
+            .collect();
+
+        serde_json::json!({
+            "today_bytes": usage.today_usage(now_ms),
+            "month_bytes": usage.month_total(now_ms),
+            "by_ssid": by_ssid,
+            "days": days,
+        })
     }
 
     fn tick_payload(&self, dec: &Decision) -> serde_json::Value {
@@ -392,6 +545,7 @@ impl Shared {
         // 当前连接只做一次轻量查询，不触发扫描。
         let connection = self.platform.wifi().current().unwrap_or_default();
         let radio_on = self.platform.wifi().radio_on().unwrap_or(true);
+        let now = chrono::Utc::now().timestamp_millis();
         serde_json::json!({
             "status": status,
             "daemon": daemon,
@@ -404,7 +558,8 @@ impl Shared {
             "connection": connection,
             "radio_on": radio_on,
             "tunnel_up": netif::any_tunnel_up(),
-            "uptime_ms": chrono::Utc::now().timestamp_millis() - self.started_ms,
+            "traffic": self.traffic_payload(now),
+            "uptime_ms": now - self.started_ms,
         })
     }
 
