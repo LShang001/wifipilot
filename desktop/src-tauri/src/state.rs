@@ -95,13 +95,24 @@ impl Platform {
             .map(|ad| ad.guid)
     }
 
-    /// 某个网络本月用量是否已经超出给它设的限额。
+    /// 某个网络的用量是否已经超出给它设的限额。月限额或日限额任一超了都算。
     pub fn is_over_quota(&self, ssid: &str, now_ms: i64) -> bool {
-        let Some(gb) = self.inner.cfg.lock().unwrap().quota_gb(ssid) else {
-            return false;
+        let (month_gb, day_gb) = {
+            let cfg = self.inner.cfg.lock().unwrap();
+            (cfg.quota_gb(ssid), cfg.daily_gb(ssid))
         };
         let usage = self.inner.usage.lock().unwrap();
-        usage.quota_ratio(ssid, gb, now_ms).map(|r| r >= 1.0).unwrap_or(false)
+        if let Some(gb) = month_gb {
+            if usage.quota_ratio(ssid, gb, now_ms).map(|r| r >= 1.0).unwrap_or(false) {
+                return true;
+            }
+        }
+        if let Some(gb) = day_gb {
+            if usage.day_quota_ratio(ssid, gb, now_ms).map(|r| r >= 1.0).unwrap_or(false) {
+                return true;
+            }
+        }
+        false
     }
 
     /// 换配置：策略参数与探测器立即生效，无线网卡匹配需要重启。
@@ -421,43 +432,38 @@ impl Shared {
         };
 
         let quotas = self.platform.config().traffic_quotas;
+        let reset_minutes = self.platform.config().daily_reset_minutes();
         let mut usage = self.platform.usage().lock().unwrap();
+        usage.set_reset_minutes(reset_minutes);
         usage.update(now_ms, ssid, counters);
 
-        // 限额提醒：过 80% 提醒一次，过 100% 再提醒一次，每个网络每月各一次。
+        // 限额提醒：过 80% 提醒一次，过 100% 再提醒一次。
+        // 月限额每个网络每月各一次，日限额每个网络每天各一次。
         for q in &quotas {
-            if q.monthly_gb <= 0.0 {
-                continue;
+            if q.monthly_gb > 0.0 {
+                if let Some(ratio) = usage.quota_ratio(&q.ssid, q.monthly_gb, now_ms) {
+                    let level = quota_level(ratio);
+                    if level > 0 && !usage.warned_this_month(&q.ssid, level, now_ms) {
+                        usage.mark_warned(&q.ssid, level, now_ms);
+                        let used = usage.month_usage_effective(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let others = usage.other_devices(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let body = quota_body(&q.ssid, "本月", used, others, q.monthly_gb);
+                        self.notify_quota(level, &body);
+                    }
+                }
             }
-            let Some(ratio) = usage.quota_ratio(&q.ssid, q.monthly_gb, now_ms) else {
-                continue;
-            };
-            let level = if ratio >= 1.0 {
-                100
-            } else if ratio >= 0.8 {
-                80
-            } else {
-                continue;
-            };
-            if usage.warned_this_month(&q.ssid, level, now_ms) {
-                continue;
+            if q.daily_gb > 0.0 {
+                if let Some(ratio) = usage.day_quota_ratio(&q.ssid, q.daily_gb, now_ms) {
+                    let level = quota_level(ratio);
+                    if level > 0 && !usage.warned_today(&q.ssid, level, now_ms) {
+                        usage.mark_warned_today(&q.ssid, level, now_ms);
+                        let used = usage.day_usage_effective(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let others = usage.day_other_devices(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let body = quota_body(&q.ssid, "今天", used, others, q.daily_gb);
+                        self.notify_quota(level, &body);
+                    }
+                }
             }
-            usage.mark_warned(&q.ssid, level, now_ms);
-            let used_gb = usage.month_usage(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
-            let title = if level == 100 {
-                "流量已超出限额"
-            } else {
-                "流量快用完了"
-            };
-            let body = format!(
-                "{} 本月已用 {:.2} GB，限额 {:.1} GB",
-                q.ssid, used_gb, q.monthly_gb
-            );
-            let _ = tauri_plugin_notification::NotificationExt::notification(&self.app)
-                .builder()
-                .title(title)
-                .body(&body)
-                .show();
         }
 
         // 每隔一阵落一次盘，避免每次评估都写文件。
@@ -474,26 +480,68 @@ impl Shared {
         }
     }
 
+    /// 弹一条限额提醒。
+    fn notify_quota(&self, level: u32, body: &str) {
+        let title = if level >= 100 { "流量已超出限额" } else { "流量快用完了" };
+        let _ = tauri_plugin_notification::NotificationExt::notification(&self.app)
+            .builder()
+            .title(title)
+            .body(body)
+            .show();
+    }
+
     /// 流量统计的界面数据。
     fn traffic_payload(&self, now_ms: i64) -> serde_json::Value {
         let cfg = self.platform.config();
         let usage = self.platform.usage().lock().unwrap();
+        let reset_minutes = cfg.daily_reset_minutes();
 
-        let mut by_ssid: Vec<serde_json::Value> = usage
-            .total_by_ssid
+        // 录过路由器读数但本机还没连过的网络也要列出来，否则界面上看不到刚录入的值。
+        let month = crate::usage::month_key(now_ms);
+        let day = crate::usage::day_key_at(now_ms, reset_minutes);
+        let mut ssids: Vec<String> = usage.total_by_ssid.keys().cloned().collect();
+        for map in [&usage.router, &usage.router_day] {
+            for key in map.keys() {
+                if let Some((period, name)) = key.split_once('|') {
+                    if (period == month || period == day) && !ssids.iter().any(|s| s == name) {
+                        ssids.push(name.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut by_ssid: Vec<serde_json::Value> = ssids
             .iter()
-            .map(|(ssid, total)| {
-                let month = usage.month_usage(ssid, now_ms);
+            .map(|ssid| {
+                let reading = usage.router_reading(ssid, now_ms);
+                let month_bytes = usage.month_usage(ssid, now_ms);
+                let day_reading = usage.router_day_reading(ssid, now_ms);
+                let day_bytes = usage.day_usage(ssid, now_ms);
                 serde_json::json!({
                     "ssid": ssid,
-                    "total_bytes": total,
-                    "month_bytes": month,
+                    "total_bytes": usage.total_by_ssid.get(ssid).copied().unwrap_or(0),
+                    "month_bytes": month_bytes,
+                    "effective_month_bytes": usage.month_usage_effective(ssid, now_ms),
+                    "other_devices_bytes": usage.other_devices(ssid, now_ms),
+                    "router_bytes": reading.map(|r| r.bytes),
+                    "router_set_at_ms": reading.map(|r| r.set_at_ms),
+                    "router_growth_bytes": reading.map(|r| month_bytes.saturating_sub(r.local_at_set)),
                     "quota_gb": cfg.quota_gb(ssid),
+                    "day_bytes": day_bytes,
+                    "effective_day_bytes": usage.day_usage_effective(ssid, now_ms),
+                    "day_other_devices_bytes": usage.day_other_devices(ssid, now_ms),
+                    "router_day_bytes": day_reading.map(|r| r.bytes),
+                    "router_day_set_at_ms": day_reading.map(|r| r.set_at_ms),
+                    "router_day_growth_bytes": day_reading.map(|r| day_bytes.saturating_sub(r.local_at_set)),
+                    "daily_quota_gb": cfg.daily_gb(ssid),
                 })
             })
             .collect();
         by_ssid.sort_by(|a, b| {
-            b["month_bytes"].as_u64().unwrap_or(0).cmp(&a["month_bytes"].as_u64().unwrap_or(0))
+            b["effective_month_bytes"]
+                .as_u64()
+                .unwrap_or(0)
+                .cmp(&a["effective_month_bytes"].as_u64().unwrap_or(0))
         });
 
         let days: Vec<serde_json::Value> = usage
@@ -507,6 +555,8 @@ impl Shared {
         serde_json::json!({
             "today_bytes": usage.today_usage(now_ms),
             "month_bytes": usage.month_total(now_ms),
+            "daily_reset_time": cfg.daily_reset_time,
+            "reset_minutes": reset_minutes,
             "by_ssid": by_ssid,
             "days": days,
         })
@@ -604,6 +654,26 @@ impl Shared {
 }
 
 // ------------------------------------------------------------ 守护循环 ---
+
+/// 用量占比落到哪个提醒档位：过 100% 是 100，过 80% 是 80，都不到是 0。
+fn quota_level(ratio: f64) -> u32 {
+    if ratio >= 1.0 {
+        100
+    } else if ratio >= 0.8 {
+        80
+    } else {
+        0
+    }
+}
+
+/// 限额提醒的正文。period 写「本月」或「今天」。
+fn quota_body(ssid: &str, period: &str, used_gb: f64, others_gb: f64, limit_gb: f64) -> String {
+    let mut body = format!("{ssid} {period}已用 {used_gb:.2} GB，限额 {limit_gb:.1} GB");
+    if others_gb > 0.0 {
+        body.push_str(&format!("（其中其它设备 {others_gb:.2} GB）"));
+    }
+    body
+}
 
 /// 守护线程故意不用 tokio 运行时：探测器内部会 `block_on` 自己的运行时，
 /// 在另一个运行时的线程里调用会 panic。这里用阻塞的 recv_timeout 等间隔。

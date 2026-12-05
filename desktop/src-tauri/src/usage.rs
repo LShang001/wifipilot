@@ -21,6 +21,21 @@ pub struct LastSample {
     pub at_ms: i64,
 }
 
+/// 用户从路由器或随身 WiFi 后台抄来的本月已用总量。
+///
+/// 路由器的读数含这台路由器下所有设备，通常比本机实测大。记录时一并存下当时的
+/// 本机累计，之后的有效口径 = 路由器读数 + 本机从那一刻起的新增量，这样读数不会
+/// 随时间变旧，也不用每次都去后台重抄。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RouterReading {
+    /// 路由器口径的已用字节数。
+    pub bytes: u64,
+    /// 录入时本机该网络本月已累计的字节数。
+    pub local_at_set: u64,
+    /// 录入时刻。
+    pub set_at_ms: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Usage {
     /// 每个网络的历史总量。
@@ -32,11 +47,23 @@ pub struct Usage {
     /// 每日总用量，键是「YYYY-MM-DD」。
     #[serde(default)]
     pub days: BTreeMap<String, u64>,
+    /// 每日每个网络的用量，键是「YYYY-MM-DD|网络名」。
+    #[serde(default)]
+    pub day_by_ssid: HashMap<String, u64>,
     #[serde(default)]
     pub last: Option<LastSample>,
     /// 已经提醒过的额度档位，避免每次评估都弹一遍。
     #[serde(default)]
     pub warned: HashMap<String, String>,
+    /// 手动录入的路由器口径月度读数，键是「YYYY-MM|网络名」。
+    #[serde(default)]
+    pub router: HashMap<String, RouterReading>,
+    /// 手动录入的路由器口径今日读数，键是「YYYY-MM-DD|网络名」。
+    #[serde(default)]
+    pub router_day: HashMap<String, RouterReading>,
+    /// 日界从零点起的分钟数：日限额每天在这个时刻清零。
+    #[serde(default)]
+    pub reset_minutes: u32,
 }
 
 fn local_date(ms: i64) -> Option<chrono::DateTime<chrono::Local>> {
@@ -44,7 +71,14 @@ fn local_date(ms: i64) -> Option<chrono::DateTime<chrono::Local>> {
 }
 
 pub fn day_key(ms: i64) -> String {
-    local_date(ms)
+    day_key_at(ms, 0)
+}
+
+/// 按给定重置时刻算「哪一天」。重置时刻之前的流量算前一天，
+/// 这样日租从凌晨四点起算时，凌晨三点用的流量不会算到新的一天里。
+pub fn day_key_at(ms: i64, reset_minutes: u32) -> String {
+    let shifted = ms - (reset_minutes.min(24 * 60) as i64) * 60_000;
+    local_date(shifted)
         .map(|d| d.format("%Y-%m-%d").to_string())
         .unwrap_or_default()
 }
@@ -53,6 +87,33 @@ pub fn month_key(ms: i64) -> String {
     local_date(ms)
         .map(|d| d.format("%Y-%m").to_string())
         .unwrap_or_default()
+}
+
+fn router_key(ssid: &str, ms: i64) -> String {
+    format!("{}|{}", month_key(ms), ssid)
+}
+
+fn router_day_key(ssid: &str, ms: i64, reset_minutes: u32) -> String {
+    format!("{}|{}", day_key_at(ms, reset_minutes), ssid)
+}
+
+/// 只保留最近 keep 天的条目。键形如「日期|网络名」，按日期段判断新旧。
+fn retain_recent_days<V>(map: &mut HashMap<String, V>, keep: usize) {
+    let mut dates: Vec<String> = map
+        .keys()
+        .filter_map(|k| k.split('|').next().map(|s| s.to_string()))
+        .collect();
+    dates.sort();
+    dates.dedup();
+    if dates.len() > keep {
+        let drop: Vec<String> = dates[..dates.len() - keep].to_vec();
+        map.retain(|k, _| {
+            k.split('|')
+                .next()
+                .map(|d| !drop.contains(&d.to_string()))
+                .unwrap_or(true)
+        });
+    }
 }
 
 impl Usage {
@@ -102,25 +163,129 @@ impl Usage {
         });
 
         if delta > 0 && !ssid.is_empty() {
+            let day = day_key_at(now_ms, self.reset_minutes);
             *self.total_by_ssid.entry(ssid.to_string()).or_insert(0) += delta;
             *self
                 .month_by_ssid
                 .entry(format!("{}|{}", month_key(now_ms), ssid))
                 .or_insert(0) += delta;
-            *self.days.entry(day_key(now_ms)).or_insert(0) += delta;
+            *self.days.entry(day.clone()).or_insert(0) += delta;
+            *self.day_by_ssid.entry(format!("{day}|{ssid}")).or_insert(0) += delta;
         }
         delta
     }
 
-    /// 某个网络本月的用量。
+    /// 某个网络本月的用量（只算本机这张网卡）。
     pub fn month_usage(&self, ssid: &str, now_ms: i64) -> u64 {
         let key = format!("{}|{}", month_key(now_ms), ssid);
         self.month_by_ssid.get(&key).copied().unwrap_or(0)
     }
 
+    /// 某个网络本月的路由器读数。
+    pub fn router_reading(&self, ssid: &str, now_ms: i64) -> Option<&RouterReading> {
+        self.router.get(&router_key(ssid, now_ms))
+    }
+
+    /// 录入路由器口径的本月读数，同时记下此刻本机已累计多少。
+    pub fn set_router(&mut self, ssid: &str, bytes: u64, now_ms: i64) {
+        let local_at_set = self.month_usage(ssid, now_ms);
+        self.router.insert(
+            router_key(ssid, now_ms),
+            RouterReading { bytes, local_at_set, set_at_ms: now_ms },
+        );
+    }
+
+    /// 清掉某个网络本月的路由器读数，返回原来有没有。
+    pub fn clear_router(&mut self, ssid: &str, now_ms: i64) -> bool {
+        self.router.remove(&router_key(ssid, now_ms)).is_some()
+    }
+
+    /// 某个网络本月的有效用量：路由器读数加上本机从录入时刻起的新增量。
+    /// 没录过路由器读数时就是本机实测；读数抄小了也不会让用量低于本机实测。
+    pub fn month_usage_effective(&self, ssid: &str, now_ms: i64) -> u64 {
+        let local = self.month_usage(ssid, now_ms);
+        match self.router_reading(ssid, now_ms) {
+            Some(r) => (r.bytes + local.saturating_sub(r.local_at_set)).max(local),
+            None => local,
+        }
+    }
+
+    /// 其它设备占掉的部分：有效口径减去本机实测，录错导致更小时按零算。
+    pub fn other_devices(&self, ssid: &str, now_ms: i64) -> u64 {
+        self.month_usage_effective(ssid, now_ms).saturating_sub(self.month_usage(ssid, now_ms))
+    }
+
     /// 今天所有网络的总用量。
     pub fn today_usage(&self, now_ms: i64) -> u64 {
-        self.days.get(&day_key(now_ms)).copied().unwrap_or(0)
+        self.days.get(&day_key_at(now_ms, self.reset_minutes)).copied().unwrap_or(0)
+    }
+
+    /// 某个网络今天（按重置时刻划界）本机用掉的流量。
+    pub fn day_usage(&self, ssid: &str, now_ms: i64) -> u64 {
+        let key = router_day_key(ssid, now_ms, self.reset_minutes);
+        self.day_by_ssid.get(&key).copied().unwrap_or(0)
+    }
+
+    /// 某个网络今天的路由器读数。
+    pub fn router_day_reading(&self, ssid: &str, now_ms: i64) -> Option<&RouterReading> {
+        self.router_day.get(&router_day_key(ssid, now_ms, self.reset_minutes))
+    }
+
+    /// 录入路由器口径的今日读数，同时记下此刻本机今天已累计多少。
+    pub fn set_router_day(&mut self, ssid: &str, bytes: u64, now_ms: i64) {
+        let local_at_set = self.day_usage(ssid, now_ms);
+        self.router_day.insert(
+            router_day_key(ssid, now_ms, self.reset_minutes),
+            RouterReading { bytes, local_at_set, set_at_ms: now_ms },
+        );
+    }
+
+    /// 清掉某个网络今天的路由器读数，返回原来有没有。
+    pub fn clear_router_day(&mut self, ssid: &str, now_ms: i64) -> bool {
+        self.router_day
+            .remove(&router_day_key(ssid, now_ms, self.reset_minutes))
+            .is_some()
+    }
+
+    /// 某个网络今天的有效用量：路由器今日读数加上本机从录入时刻起的新增量。
+    /// 没录过就是本机实测；读数抄小了也不会让用量低于本机实测。
+    pub fn day_usage_effective(&self, ssid: &str, now_ms: i64) -> u64 {
+        let local = self.day_usage(ssid, now_ms);
+        match self.router_day_reading(ssid, now_ms) {
+            Some(r) => (r.bytes + local.saturating_sub(r.local_at_set)).max(local),
+            None => local,
+        }
+    }
+
+    /// 今天其它设备占掉的部分。
+    pub fn day_other_devices(&self, ssid: &str, now_ms: i64) -> u64 {
+        self.day_usage_effective(ssid, now_ms)
+            .saturating_sub(self.day_usage(ssid, now_ms))
+    }
+
+    /// 某个网络今天用量占日限额的比例。没有设日限额时返回 None。
+    pub fn day_quota_ratio(&self, ssid: &str, daily_gb: f64, now_ms: i64) -> Option<f64> {
+        if daily_gb <= 0.0 {
+            return None;
+        }
+        let limit = daily_gb * 1_000_000_000.0;
+        Some(self.day_usage_effective(ssid, now_ms) as f64 / limit)
+    }
+
+    /// 今天这个档位提醒过了没有。档位用百分比整数表示（80、100）。
+    pub fn warned_today(&self, ssid: &str, level: u32, now_ms: i64) -> bool {
+        let key = format!("{}|{}|{}", day_key_at(now_ms, self.reset_minutes), ssid, level);
+        self.warned.contains_key(&key)
+    }
+
+    pub fn mark_warned_today(&mut self, ssid: &str, level: u32, now_ms: i64) {
+        let key = format!("{}|{}|{}", day_key_at(now_ms, self.reset_minutes), ssid, level);
+        self.warned.insert(key, String::new());
+    }
+
+    /// 改日界时刻。改完只影响之后的归属，历史条目保留原来的键。
+    pub fn set_reset_minutes(&mut self, minutes: u32) {
+        self.reset_minutes = minutes.min(24 * 60);
     }
 
     /// 本月所有网络的总用量。
@@ -134,12 +299,13 @@ impl Usage {
     }
 
     /// 某个网络本月用量占限额的比例。没有设限额时返回 None。
+    /// 用有效口径算，所以路由器上其它设备用掉的也算在限额里。
     pub fn quota_ratio(&self, ssid: &str, quota_gb: f64, now_ms: i64) -> Option<f64> {
         if quota_gb <= 0.0 {
             return None;
         }
         let limit = quota_gb * 1_000_000_000.0;
-        Some(self.month_usage(ssid, now_ms) as f64 / limit)
+        Some(self.month_usage_effective(ssid, now_ms) as f64 / limit)
     }
 
     /// 这个月这个档位提醒过了没有。档位用百分比整数表示（80、100）。
@@ -168,6 +334,10 @@ impl Usage {
             }
         }
 
+        // 按日按网络的明细和路由器今日读数同样只留 60 天。
+        retain_recent_days(&mut self.day_by_ssid, KEEP_DAYS);
+        retain_recent_days(&mut self.router_day, KEEP_DAYS);
+
         let mut months: Vec<String> = self
             .month_by_ssid
             .keys()
@@ -182,17 +352,53 @@ impl Usage {
             });
         }
 
-        // 提醒记录跟着月份走，超过三个月的清掉。
-        let mut warned_months: Vec<String> = self
-            .warned
-            .keys()
-            .filter_map(|k| k.split('|').next().map(|s| s.to_string()))
-            .collect();
+        // 提醒记录跟着周期走：月档留三个月，日档留 60 天。
+        // 月键形如「YYYY-MM|网络|档位」，日键形如「YYYY-MM-DD|网络|档位」，靠日期段长度区分。
+        let mut warned_months: Vec<String> = Vec::new();
+        let mut warned_days: Vec<String> = Vec::new();
+        for k in self.warned.keys() {
+            if let Some(head) = k.split('|').next() {
+                match head.len() {
+                    7 => warned_months.push(head.to_string()),
+                    10 => warned_days.push(head.to_string()),
+                    _ => {}
+                }
+            }
+        }
         warned_months.sort();
         warned_months.dedup();
         if warned_months.len() > 3 {
             let drop: Vec<String> = warned_months[..warned_months.len() - 3].to_vec();
-            self.warned
+            self.warned.retain(|k, _| {
+                k.split('|')
+                    .next()
+                    .map(|m| m.len() != 7 || !drop.contains(&m.to_string()))
+                    .unwrap_or(true)
+            });
+        }
+        warned_days.sort();
+        warned_days.dedup();
+        if warned_days.len() > KEEP_DAYS {
+            let drop: Vec<String> = warned_days[..warned_days.len() - KEEP_DAYS].to_vec();
+            self.warned.retain(|k, _| {
+                k.split('|')
+                    .next()
+                    .map(|d| d.len() != 10 || !drop.contains(&d.to_string()))
+                    .unwrap_or(true)
+            });
+        }
+
+        // 路由器月度读数同样只留最近 12 个月。
+        let mut router_months: Vec<String> = self
+            .router
+            .keys()
+            .filter_map(|k| k.split('|').next().map(|s| s.to_string()))
+            .collect();
+        router_months.sort();
+        router_months.dedup();
+        if router_months.len() > KEEP_MONTHS {
+            let drop: Vec<String> = router_months[..router_months.len() - KEEP_MONTHS].to_vec();
+            self.router
                 .retain(|k, _| k.split('|').next().map(|m| !drop.contains(&m.to_string())).unwrap_or(true));
         }
     }
@@ -345,5 +551,267 @@ mod tests {
         let u = Usage::load(Path::new("Z:/definitely/not/here.json"));
         assert!(u.total_by_ssid.is_empty());
         assert!(u.last.is_none());
+    }
+
+    #[test]
+    fn router_reading_adds_local_growth_after_it_was_recorded() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(1_000_000_000, 0)); // 本机 1 GB
+
+        // 路由器后台显示 5 GB，含其它设备。
+        u.set_router("Home", 5_000_000_000, now + 2_000);
+        assert_eq!(u.month_usage_effective("Home", now + 2_000), 5_000_000_000);
+        assert_eq!(u.other_devices("Home", now + 2_000), 4_000_000_000);
+
+        // 之后本机又用了 0.5 GB。
+        u.update(now + 3_000, "Home", counters(1_500_000_000, 0));
+        assert_eq!(u.month_usage("Home", now + 3_000), 1_500_000_000);
+        assert_eq!(u.month_usage_effective("Home", now + 3_000), 5_500_000_000);
+    }
+
+    #[test]
+    fn effective_usage_falls_back_to_local_without_router_reading() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(700, 300));
+        assert_eq!(u.month_usage_effective("Home", now + 1_000), 1_000);
+        assert_eq!(u.other_devices("Home", now + 1_000), 0);
+    }
+
+    #[test]
+    fn quota_ratio_counts_other_devices() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(1_000_000_000, 0));
+        // 只看本机 1 GB、限额 10 GB 时离 80% 还远。
+        assert!(u.quota_ratio("Home", 10.0, now + 1_000).unwrap() < 0.8);
+        // 路由器口径 9 GB 时已经过线。
+        u.set_router("Home", 9_000_000_000, now + 2_000);
+        let ratio = u.quota_ratio("Home", 10.0, now + 2_000).unwrap();
+        assert!((ratio - 0.9).abs() < 1e-9, "实际 {ratio}");
+    }
+
+    #[test]
+    fn router_reading_smaller_than_local_keeps_local_usage() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(3_000_000_000, 0));
+        // 抄错了：路由器读数比本机实测还小，有效口径不能跟着变小。
+        u.set_router("Home", 1_000_000_000, now + 2_000);
+        assert_eq!(u.month_usage_effective("Home", now + 2_000), 3_000_000_000);
+        assert_eq!(u.other_devices("Home", now + 2_000), 0);
+    }
+
+    #[test]
+    fn clear_router_removes_the_reading() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.set_router("Home", 5_000_000_000, now);
+        assert!(u.router_reading("Home", now).is_some());
+        assert!(u.clear_router("Home", now));
+        assert!(u.router_reading("Home", now).is_none());
+        assert!(!u.clear_router("Home", now));
+    }
+
+    #[test]
+    fn router_reading_survives_save_and_load() {
+        let dir = std::env::temp_dir().join("wifipilot-usage-router-test");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.json");
+
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(1_000, 0));
+        u.set_router("Home", 8_000_000_000, now + 2_000);
+        u.save(&path).unwrap();
+
+        let back = Usage::load(&path);
+        let r = back.router_reading("Home", now).unwrap();
+        assert_eq!(r.bytes, 8_000_000_000);
+        assert_eq!(r.local_at_set, 1_000);
+        assert_eq!(back.month_usage_effective("Home", now), 8_000_000_000);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// 2026-12-06 指定钟点（本地时间）。
+    fn at(h: u32, m: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(2026, 12, 6)
+            .unwrap()
+            .and_hms_opt(h, m, 0)
+            .unwrap()
+            .and_local_timezone(chrono::Local)
+            .earliest()
+            .unwrap()
+            .timestamp_millis()
+    }
+
+    #[test]
+    fn day_usage_is_tracked_per_network() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(1_000, 0));
+        u.update(now + 2_000, "Backup", counters(1_500, 0));
+        u.update(now + 3_000, "Backup", counters(2_500, 0));
+
+        assert_eq!(u.day_usage("Home", now), 1_000);
+        assert_eq!(u.day_usage("Backup", now), 1_500);
+        assert_eq!(u.today_usage(now), 2_500);
+        assert_eq!(u.day_usage("Other", now), 0);
+    }
+
+    #[test]
+    fn daily_reset_time_moves_the_day_boundary() {
+        let mut u = Usage::default();
+        u.set_reset_minutes(4 * 60); // 每天 04:00 清零
+
+        // 03:00 还在前一天的账上。
+        u.update(at(2, 0), "Home", counters(0, 0));
+        u.update(at(3, 0), "Home", counters(1_000, 0));
+        assert_eq!(u.day_usage("Home", at(3, 0)), 1_000);
+        assert_eq!(day_key_at(at(3, 0), 240), day_key_at(at(2, 0), 240));
+
+        // 04:00 之后是新的一天。
+        u.update(at(4, 30), "Home", counters(1_600, 0));
+        assert_eq!(u.day_usage("Home", at(4, 30)), 600);
+        assert_ne!(day_key_at(at(4, 30), 240), day_key_at(at(3, 0), 240));
+        assert_eq!(u.today_usage(at(4, 30)), 600);
+
+        // 零点重置时行为不变。
+        assert_eq!(day_key_at(at(3, 0), 0), day_key_at(at(3, 0), 0));
+        assert_eq!(day_key_at(at(3, 0), 0), "2026-12-06".to_string());
+    }
+
+    #[test]
+    fn day_quota_ratio_uses_the_daily_limit() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(800_000_000, 0)); // 0.8 GB
+
+        let ratio = u.day_quota_ratio("Home", 1.0, now).unwrap();
+        assert!((ratio - 0.8).abs() < 1e-9, "实际 {ratio}");
+        assert!(u.day_quota_ratio("Home", 0.0, now).is_none());
+    }
+
+    #[test]
+    fn router_day_reading_adds_local_growth_and_never_shrinks() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(1_000_000_000, 0)); // 本机今日 1 GB
+
+        // 路由器后台显示今天 5 GB，含其它设备。
+        u.set_router_day("Home", 5_000_000_000, now + 2_000);
+        assert_eq!(u.day_usage_effective("Home", now + 2_000), 5_000_000_000);
+        assert_eq!(u.day_other_devices("Home", now + 2_000), 4_000_000_000);
+
+        // 之后本机又用了 0.5 GB。
+        u.update(now + 3_000, "Home", counters(1_500_000_000, 0));
+        assert_eq!(u.day_usage_effective("Home", now + 3_000), 5_500_000_000);
+
+        // 抄小了：有效口径不能低于本机实测。
+        u.set_router_day("Home", 1_000_000_000, now + 4_000);
+        assert_eq!(u.day_usage_effective("Home", now + 4_000), 1_500_000_000);
+        assert_eq!(u.day_other_devices("Home", now + 4_000), 0);
+
+        assert!(u.clear_router_day("Home", now + 4_000));
+        assert_eq!(u.day_usage_effective("Home", now + 4_000), 1_500_000_000);
+        assert!(!u.clear_router_day("Home", now + 4_000));
+    }
+
+    #[test]
+    fn router_day_reading_expires_with_the_day() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(1_000, 0));
+        u.set_router_day("Home", 5_000_000_000, now + 2_000);
+
+        // 第二天没有再录，读数不该继续生效。
+        let tomorrow = now + 24 * 3600 * 1000;
+        assert!(u.router_day_reading("Home", tomorrow).is_none());
+        assert_eq!(u.day_usage_effective("Home", tomorrow), 0);
+        // 月度读数不受影响。
+        assert!(u.router_reading("Home", tomorrow).is_none());
+    }
+
+    #[test]
+    fn day_quota_ratio_counts_other_devices() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        u.update(now, "Home", counters(0, 0));
+        u.update(now + 1_000, "Home", counters(1_000_000_000, 0));
+        assert!(u.day_quota_ratio("Home", 10.0, now + 1_000).unwrap() < 0.8);
+        u.set_router_day("Home", 9_000_000_000, now + 2_000);
+        let ratio = u.day_quota_ratio("Home", 10.0, now + 2_000).unwrap();
+        assert!((ratio - 0.9).abs() < 1e-9, "实际 {ratio}");
+    }
+
+    #[test]
+    fn daily_warning_dedups_per_day_and_resets_next_day() {
+        let mut u = Usage::default();
+        let now = base_ms();
+        assert!(!u.warned_today("Home", 80, now));
+        u.mark_warned_today("Home", 80, now);
+        assert!(u.warned_today("Home", 80, now));
+        assert!(!u.warned_today("Home", 100, now));
+        // 同一天提醒过就不要再弹。
+        assert!(u.warned_today("Home", 80, now + 3_600_000));
+
+        // 第二天重新开始。
+        let tomorrow = now + 24 * 3600 * 1000;
+        assert!(!u.warned_today("Home", 80, tomorrow));
+        // 月度提醒记录与日提醒互不干扰。
+        assert!(!u.warned_this_month("Home", 80, now));
+    }
+
+    #[test]
+    fn daily_warning_follows_the_reset_time() {
+        let mut u = Usage::default();
+        u.set_reset_minutes(4 * 60);
+        u.mark_warned_today("Home", 80, at(3, 0));
+        // 还在同一个计费日里。
+        assert!(u.warned_today("Home", 80, at(3, 30)));
+        // 过了 04:00 就是新的一天。
+        assert!(!u.warned_today("Home", 80, at(4, 1)));
+    }
+
+    #[test]
+    fn prune_drops_old_daily_detail() {
+        let mut u = Usage::default();
+        for i in 0..80 {
+            let day = format!("2026-{:02}-{:02}", (i / 28) + 1, (i % 28) + 1);
+            u.day_by_ssid.insert(format!("{day}|Home"), i as u64);
+            u.router_day.insert(
+                format!("{day}|Home"),
+                RouterReading { bytes: 1, local_at_set: 0, set_at_ms: 0 },
+            );
+            u.warned.insert(format!("{day}|Home|80"), String::new());
+        }
+        u.prune();
+        assert!(u.day_by_ssid.len() <= 60);
+        assert!(u.router_day.len() <= 60);
+        assert!(u.warned.len() <= 60);
+    }
+
+    #[test]
+    fn reset_minutes_survives_save_and_load() {
+        let dir = std::env::temp_dir().join("wifipilot-usage-reset-test");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic.json");
+
+        let mut u = Usage::default();
+        u.set_reset_minutes(270);
+        u.save(&path).unwrap();
+        let back = Usage::load(&path);
+        assert_eq!(back.reset_minutes, 270);
+        let _ = fs::remove_file(&path);
     }
 }

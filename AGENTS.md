@@ -38,6 +38,8 @@ pnpm tauri build      # 打包
 Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 前端类型检查：`cd desktop && pnpm typecheck`。
 
+打包签名：`desktop/scripts/sign-windows.ps1`，由 `WIFIPILOT_SIGN_THUMBPRINT` 等环境变量驱动，不设指纹时跳过并照常打包。signCommand 的工作目录是 `desktop/src-tauri`，脚本路径要写成 `..\scripts\sign-windows.ps1`。在 PowerShell 7 的环境里打包时，脚本会剔除 PSModulePath 里的 PowerShell 7 模块目录，否则 Windows PowerShell 5.1 加载不了 `Cert:` 驱动与 `Get-AuthenticodeSignature`。
+
 宣布完成前：跑完对应实现的三条命令，并确认 `git status` 里没有意外文件。
 
 ## 关键路径
@@ -53,8 +55,9 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 | `desktop/src-tauri/src/policy/` | Rust 版策略内核，`tests.rs` 与 Go 版 `policy_test.go` 场景一一对应 |
 | `desktop/src-tauri/src/wifi.rs` | wlanapi 手写 FFI，偏移常量与双布局校验都在这里 |
 | `desktop/src-tauri/src/traffic.rs` | 网卡字节计数（GetIfTable2），按接口 GUID 精确匹配 |
-| `desktop/src-tauri/src/usage.rs` | 流量按网络、按日、按月累计与限额判定 |
+| `desktop/src-tauri/src/usage.rs` | 流量按网络、按日、按月累计，路由器口径与限额判定；日界由 `reset_minutes` 平移 |
 | `desktop/src-tauri/src/state.rs` | 守护循环、事件广播与命令之间的接线 |
+| `desktop/scripts/sign-windows.ps1` | 打包签名脚本，`tauri.conf.json` 的 `signCommand` 调用它 |
 
 ## 原则
 
@@ -84,3 +87,4 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 - `[pit-006]` Go 的 map 取缺失键返回零值，Rust 会 panic — 移植时凡是用下标访问 map 的地方都要改成 `get`
 - `[pit-007]` 探测器的 `block_on` 不能在另一个 tokio 运行时线程里调用 — 守护循环用阻塞的 `recv_timeout`，不用异步运行时
 - `[pit-008]` MinGW 链接器导出 cdylib 时会撞上 `export ordinal too large` — 桌面端只留 `rlib`
+- `[pit-009]` 前端快照每 10 秒刷新一次且 `snapshot.config` 每次都是新对象 — `useEffect([snapshot.config])` 会把正在编辑的草稿冲掉；改成 `useMemo(() => JSON.stringify(...))` 后按字符串比较，只在内容真变了时同步

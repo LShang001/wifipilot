@@ -52,11 +52,15 @@ export function signalLabel(signal: number): string {
   return "未知";
 }
 
-/** 字节数 → 友好文本 */
+/**
+ * 字节数 → 友好文本。
+ * 统一用十进制（1 GB = 1000 MB），跟路由器和运营商后台的写法一致，
+ * 这样照着后台抄进来的读数显示出来是同一个数。
+ */
 export function bytes(n: number): string {
   if (!n) return "0 B";
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 ** 2) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 ** 3) return `${(n / 1024 ** 2).toFixed(1)} MB`;
-  return `${(n / 1024 ** 3).toFixed(2)} GB`;
+  if (n < 1000) return `${n} B`;
+  if (n < 1000 ** 2) return `${(n / 1000).toFixed(1)} KB`;
+  if (n < 1000 ** 3) return `${(n / 1000 ** 2).toFixed(1)} MB`;
+  return `${(n / 1000 ** 3).toFixed(2)} GB`;
 }

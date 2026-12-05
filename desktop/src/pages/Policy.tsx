@@ -25,10 +25,12 @@ export default function Policy({ snapshot, onRefresh }: Props) {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
 
-  // 外部改了配置（命令行、编辑器）时同步过来。
+  // 外部改了配置（命令行、编辑器）时同步过来。快照每 10 秒刷新一次且每次都是新对象，
+  // 所以只在配置内容真的变了时才覆盖草稿，否则正在编辑的未保存修改会被冲掉。
+  const configKey = useMemo(() => JSON.stringify(snapshot.config), [snapshot.config]);
   useEffect(() => {
-    setDraft(snapshot.config);
-  }, [snapshot.config]);
+    setDraft(JSON.parse(configKey) as ConfigFile);
+  }, [configKey]);
 
   const dirty = useMemo(
     () => JSON.stringify(draft) !== JSON.stringify(snapshot.config),
@@ -78,7 +80,7 @@ export default function Policy({ snapshot, onRefresh }: Props) {
     set("networks", draft.networks.filter((_, idx) => idx !== i));
 
   const addQuota = () =>
-    set("traffic_quotas", [...draft.traffic_quotas, { ssid: "", monthly_gb: 10 }]);
+    set("traffic_quotas", [...draft.traffic_quotas, { ssid: "", monthly_gb: 10, daily_gb: 0 }]);
 
   const updateQuota = (i: number, patch: Partial<NetworkQuota>) => {
     const next = draft.traffic_quotas.map((q, idx) => (idx === i ? { ...q, ...patch } : q));
@@ -256,7 +258,7 @@ export default function Policy({ snapshot, onRefresh }: Props) {
       <Card>
         <CardHeader
           title="流量限额"
-          description="给有月限额的设备（随身 WiFi、流量卡）设上限。达到 80% 与 100% 各提醒一次；本月已超额的网络不会被自动选为候选。"
+          description="给有限额的设备（随身 WiFi、流量卡）设上限。达到 80% 与 100% 各提醒一次；已超额的网络不会被自动选为候选。写 0 表示不限。"
           action={
             <Button size="sm" variant="secondary" onClick={addQuota}>
               <Plus className="size-3.5" />
@@ -264,20 +266,29 @@ export default function Policy({ snapshot, onRefresh }: Props) {
             </Button>
           }
         />
-        <div className="px-5 pb-5">
+        <div className="space-y-4 px-5 pb-5">
+          <Field label="日限额每天清零的时刻" hint="写成 HH:MM，按本机时间算。运营商或设备的日租不一定从零点起算。">
+            <Input
+              value={draft.daily_reset_time}
+              placeholder="00:00"
+              onChange={(e) => set("daily_reset_time", e.target.value)}
+              className="w-28"
+            />
+          </Field>
           {draft.traffic_quotas.length === 0 ? (
             <div className="rounded-lg border border-dashed border-zinc-200 px-4 py-6 text-center text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400">
               没有设限额，流量只统计不提醒。
             </div>
           ) : (
             <div className="space-y-2">
-              <div className="grid grid-cols-[1fr_120px_36px] gap-3 px-1 text-[11px] font-medium tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
+              <div className="grid grid-cols-[1fr_120px_120px_36px] gap-3 px-1 text-[11px] font-medium tracking-wide text-zinc-500 uppercase dark:text-zinc-400">
                 <span>网络名称</span>
                 <span>每月限额（GB）</span>
+                <span>每天限额（GB）</span>
                 <span />
               </div>
               {draft.traffic_quotas.map((q, i) => (
-                <div key={i} className="grid grid-cols-[1fr_120px_36px] items-center gap-3">
+                <div key={i} className="grid grid-cols-[1fr_120px_120px_36px] items-center gap-3">
                   <Input
                     value={q.ssid}
                     placeholder="SSID"
@@ -289,6 +300,14 @@ export default function Policy({ snapshot, onRefresh }: Props) {
                     step={0.5}
                     value={q.monthly_gb}
                     onChange={(e) => updateQuota(i, { monthly_gb: Number(e.target.value) || 0 })}
+                    className="text-right tabular-nums"
+                  />
+                  <Input
+                    type="number"
+                    min={0}
+                    step={0.1}
+                    value={q.daily_gb}
+                    onChange={(e) => updateQuota(i, { daily_gb: Number(e.target.value) || 0 })}
                     className="text-right tabular-nums"
                   />
                   <Button size="sm" variant="ghost" onClick={() => removeQuota(i)} aria-label="删除">

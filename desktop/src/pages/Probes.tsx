@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { CheckCircle2, Play, Save, ShieldCheck, XCircle } from "lucide-react";
 
 import {
@@ -55,9 +55,12 @@ export default function Probes({ snapshot }: Props) {
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
 
+  // 快照每 10 秒刷新一次，probes 数组每次都是新引用；只在内容真的变了时才覆盖
+  // 文本框，否则正在编辑的未保存内容会被冲掉。
+  const probesKey = useMemo(() => JSON.stringify(snapshot.config.probes), [snapshot.config.probes]);
   useEffect(() => {
-    setText(formatEndpoints(snapshot.config.probes));
-  }, [snapshot.config.probes]);
+    setText(formatEndpoints(JSON.parse(probesKey) as Endpoint[]));
+  }, [probesKey]);
 
   const dirty = text !== formatEndpoints(snapshot.config.probes);
 

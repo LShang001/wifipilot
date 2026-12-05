@@ -65,15 +65,22 @@ pub struct File {
     /// 每个网络每月的流量限额。留空表示不限制。
     #[serde(default)]
     pub traffic_quotas: Vec<NetworkQuota>,
+    /// 日限额每天在哪个时刻清零，写成「HH:MM」，按本机时间算。
+    /// 运营商或随身 WiFi 的日租不一定从零点起算，这里跟着它对齐。
+    #[serde(default = "d_daily_reset_time")]
+    pub daily_reset_time: String,
 }
 
-/// 某个网络的月流量限额。
+/// 某个网络的流量限额。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkQuota {
     pub ssid: String,
     /// 每月限额，单位 GB。0 表示不限制这个网络。
     #[serde(default)]
     pub monthly_gb: f64,
+    /// 每天限额，单位 GB。0 表示不限制这个网络。
+    #[serde(default)]
+    pub daily_gb: f64,
 }
 
 fn d_check_interval() -> i32 { 10 }
@@ -90,6 +97,18 @@ fn d_backoff_max() -> i32 { 1800 }
 fn d_true() -> bool { true }
 fn d_verify_timeout() -> i32 { 30 }
 fn d_probe_timeout() -> i32 { 5 }
+fn d_daily_reset_time() -> String { "00:00".to_string() }
+
+/// 把「HH:MM」解析成从零点起的分钟数。格式不对返回 None。
+pub fn parse_hhmm(s: &str) -> Option<u32> {
+    let (h, m) = s.trim().split_once(':')?;
+    let h: u32 = h.trim().parse().ok()?;
+    let m: u32 = m.trim().parse().ok()?;
+    if h > 23 || m > 59 {
+        return None;
+    }
+    Some(h * 60 + m)
+}
 
 fn d_hotspot_patterns() -> Vec<String> {
     [
@@ -133,6 +152,7 @@ impl Default for File {
             probe_timeout_sec: d_probe_timeout(),
             log_path: String::new(),
             traffic_quotas: Vec::new(),
+            daily_reset_time: d_daily_reset_time(),
         }
     }
 }
@@ -221,11 +241,20 @@ impl File {
                 return Err("流量限额的网络名称不能为空".into());
             }
             if q.monthly_gb < 0.0 {
-                return Err(format!("网络 {} 的流量限额不能为负", q.ssid));
+                return Err(format!("网络 {} 的月流量限额不能为负", q.ssid));
+            }
+            if q.daily_gb < 0.0 {
+                return Err(format!("网络 {} 的日流量限额不能为负", q.ssid));
             }
             if seen.insert(q.ssid.to_lowercase(), ()).is_some() {
                 return Err(format!("网络 {} 的流量限额重复", q.ssid));
             }
+        }
+        if parse_hhmm(&self.daily_reset_time).is_none() {
+            return Err(format!(
+                "daily_reset_time 要写成「HH:MM」（00:00 到 23:59），现在是 {}",
+                self.daily_reset_time
+            ));
         }
         self.policy().validate()
     }
@@ -237,6 +266,20 @@ impl File {
             .find(|q| q.ssid.eq_ignore_ascii_case(ssid) || q.ssid == ssid)
             .map(|q| q.monthly_gb)
             .filter(|gb| *gb > 0.0)
+    }
+
+    /// 某个网络设的日流量限额（GB）。没设返回 None。
+    pub fn daily_gb(&self, ssid: &str) -> Option<f64> {
+        self.traffic_quotas
+            .iter()
+            .find(|q| q.ssid.eq_ignore_ascii_case(ssid) || q.ssid == ssid)
+            .map(|q| q.daily_gb)
+            .filter(|gb| *gb > 0.0)
+    }
+
+    /// 日限额每天清零的时刻，从零点起的分钟数。写坏了按零点算。
+    pub fn daily_reset_minutes(&self) -> u32 {
+        parse_hhmm(&self.daily_reset_time).unwrap_or(0)
     }
 
     pub fn probe_options(&self) -> probe::Options {
@@ -323,27 +366,69 @@ mod tests {
     fn quota_lookup_is_case_insensitive_and_skips_zero() {
         let mut f = File::default();
         f.traffic_quotas = vec![
-            NetworkQuota { ssid: "Home".into(), monthly_gb: 20.0 },
-            NetworkQuota { ssid: "Backup".into(), monthly_gb: 0.0 },
+            NetworkQuota { ssid: "Home".into(), monthly_gb: 20.0, daily_gb: 2.0 },
+            NetworkQuota { ssid: "Backup".into(), monthly_gb: 0.0, daily_gb: 0.0 },
         ];
         assert_eq!(f.quota_gb("home"), Some(20.0));
         assert_eq!(f.quota_gb("Home"), Some(20.0));
+        assert_eq!(f.daily_gb("home"), Some(2.0));
+        assert_eq!(f.daily_gb("Home"), Some(2.0));
         // 限额写 0 等于不限制。
         assert_eq!(f.quota_gb("Backup"), None);
+        assert_eq!(f.daily_gb("Backup"), None);
         assert_eq!(f.quota_gb("Other"), None);
+        assert_eq!(f.daily_gb("Other"), None);
     }
 
     #[test]
     fn negative_and_duplicate_quotas_are_rejected() {
         let mut f = File::default();
-        f.traffic_quotas = vec![NetworkQuota { ssid: "Home".into(), monthly_gb: -1.0 }];
+        f.traffic_quotas = vec![NetworkQuota { ssid: "Home".into(), monthly_gb: -1.0, daily_gb: 0.0 }];
+        assert!(f.validate().is_err());
+
+        let mut f = File::default();
+        f.traffic_quotas = vec![NetworkQuota { ssid: "Home".into(), monthly_gb: 10.0, daily_gb: -0.5 }];
         assert!(f.validate().is_err());
 
         let mut f = File::default();
         f.traffic_quotas = vec![
-            NetworkQuota { ssid: "Home".into(), monthly_gb: 10.0 },
-            NetworkQuota { ssid: "home".into(), monthly_gb: 20.0 },
+            NetworkQuota { ssid: "Home".into(), monthly_gb: 10.0, daily_gb: 1.0 },
+            NetworkQuota { ssid: "home".into(), monthly_gb: 20.0, daily_gb: 2.0 },
         ];
         assert!(f.validate().is_err());
+    }
+
+    #[test]
+    fn daily_reset_time_is_parsed_and_validated() {
+        assert_eq!(parse_hhmm("00:00"), Some(0));
+        assert_eq!(parse_hhmm("04:30"), Some(270));
+        assert_eq!(parse_hhmm(" 23:59 "), Some(23 * 60 + 59));
+        assert_eq!(parse_hhmm("24:00"), None);
+        assert_eq!(parse_hhmm("4:60"), None);
+        assert_eq!(parse_hhmm("凌晨"), None);
+        assert_eq!(parse_hhmm(""), None);
+
+        let mut f = File::default();
+        assert_eq!(f.daily_reset_minutes(), 0);
+        f.daily_reset_time = "04:00".into();
+        assert_eq!(f.daily_reset_minutes(), 240);
+        assert!(f.validate().is_ok());
+
+        f.daily_reset_time = "25:00".into();
+        assert!(f.validate().is_err());
+        // 写坏了也不能把日界算歪，按零点兜底。
+        assert_eq!(f.daily_reset_minutes(), 0);
+    }
+
+    #[test]
+    fn daily_reset_time_defaults_when_missing_from_json() {
+        let dir = std::env::temp_dir().join("wifipilot-cfg-reset-test");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("noreset.json");
+        fs::write(&path, br#"{"hard_fail_threshold": 4}"#).unwrap();
+        let f = File::load(&path).unwrap();
+        assert_eq!(f.daily_reset_time, "00:00");
+        assert_eq!(f.daily_reset_minutes(), 0);
+        let _ = fs::remove_file(&path);
     }
 }

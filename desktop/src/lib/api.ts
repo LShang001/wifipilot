@@ -137,18 +137,40 @@ export interface ConfigFile {
   probe_timeout_sec: number;
   log_path: string;
   traffic_quotas: NetworkQuota[];
+  /** 日限额每天清零的时刻，「HH:MM」。 */
+  daily_reset_time: string;
 }
 
 export interface NetworkQuota {
   ssid: string;
   monthly_gb: number;
+  /** 每天限额（GB），0 表示不限制。 */
+  daily_gb: number;
 }
 
 export interface TrafficSsid {
   ssid: string;
   total_bytes: number;
   month_bytes: number;
+  /** 有效口径：路由器读数加上本机从录入时刻起的新增量。 */
+  effective_month_bytes: number;
+  /** 其它设备占掉的部分。 */
+  other_devices_bytes: number;
+  router_bytes: number | null;
+  router_set_at_ms: number | null;
+  /** 录入读数之后本机又用掉的字节数。 */
+  router_growth_bytes: number | null;
   quota_gb: number | null;
+  /** 今天本机用掉的字节数。 */
+  day_bytes: number;
+  /** 今天的有效口径。 */
+  effective_day_bytes: number;
+  /** 今天其它设备占掉的部分。 */
+  day_other_devices_bytes: number;
+  router_day_bytes: number | null;
+  router_day_set_at_ms: number | null;
+  router_day_growth_bytes: number | null;
+  daily_quota_gb: number | null;
 }
 
 export interface TrafficDay {
@@ -159,6 +181,10 @@ export interface TrafficDay {
 export interface Traffic {
   today_bytes: number;
   month_bytes: number;
+  /** 日限额每天清零的时刻，「HH:MM」。 */
+  daily_reset_time: string;
+  /** 日界从零点起的分钟数。 */
+  reset_minutes: number;
   by_ssid: TrafficSsid[];
   days: TrafficDay[];
 }
@@ -261,6 +287,20 @@ export const api = {
   probeSettings: () =>
     invoke<{ timeout_ms: number; slow_latency_ms: number; endpoints: Endpoint[] }>("probe_settings"),
   trafficReset: () => invoke<{ reset: boolean }>("traffic_reset"),
+  trafficSetRouter: (ssid: string, bytes: number) =>
+    invoke<{ ssid: string; bytes: number; effective_month_bytes: number }>("traffic_set_router", {
+      ssid,
+      bytes,
+    }),
+  trafficClearRouter: (ssid: string) =>
+    invoke<{ ssid: string; removed: boolean }>("traffic_clear_router", { ssid }),
+  trafficSetRouterDay: (ssid: string, bytes: number) =>
+    invoke<{ ssid: string; bytes: number; effective_day_bytes: number }>("traffic_set_router_day", {
+      ssid,
+      bytes,
+    }),
+  trafficClearRouterDay: (ssid: string) =>
+    invoke<{ ssid: string; removed: boolean }>("traffic_clear_router_day", { ssid }),
 };
 
 // ------------------------------------------------------------ 显示映射 ---

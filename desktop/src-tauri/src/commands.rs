@@ -202,7 +202,7 @@ pub fn probe_settings(state: S) -> serde_json::Value {
     })
 }
 
-/// 清空流量统计并落盘。限额提醒记录也一并清掉。
+/// 清空流量统计并落盘。限额提醒记录和路由器读数也一并清掉。
 #[tauri::command]
 pub async fn traffic_reset(state: S<'_>) -> Result<serde_json::Value, String> {
     let shared = state.inner().clone();
@@ -211,6 +211,101 @@ pub async fn traffic_reset(state: S<'_>) -> Result<serde_json::Value, String> {
         *usage = crate::usage::Usage::default();
         usage.save(shared.platform.usage_path())?;
         Ok(serde_json::json!({ "reset": true }))
+    })
+    .await?
+}
+
+/// 录入路由器或随身 WiFi 后台显示的本月已用总量（字节）。
+///
+/// 有效口径 = 这个读数加上本机从录入时刻起的新增量，所以不用反复去后台重抄。
+#[tauri::command]
+pub async fn traffic_set_router(state: S<'_>, ssid: String, bytes: u64) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let ssid = ssid.trim().to_string();
+        if ssid.is_empty() {
+            return Err("网络名不能为空".to_string());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut usage = shared.platform.usage().lock().unwrap();
+        usage.set_router(&ssid, bytes, now);
+        usage.save(shared.platform.usage_path())?;
+        Ok(serde_json::json!({
+            "ssid": ssid,
+            "bytes": bytes,
+            "effective_month_bytes": usage.month_usage_effective(&ssid, now),
+        }))
+    })
+    .await?
+}
+
+/// 清掉某个网络本月的路由器读数，回到只看本机网卡的口径。
+#[tauri::command]
+pub async fn traffic_clear_router(state: S<'_>, ssid: String) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let ssid = ssid.trim().to_string();
+        if ssid.is_empty() {
+            return Err("网络名不能为空".to_string());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut usage = shared.platform.usage().lock().unwrap();
+        let removed = usage.clear_router(&ssid, now);
+        usage.save(shared.platform.usage_path())?;
+        Ok(serde_json::json!({ "ssid": ssid, "removed": removed }))
+    })
+    .await?
+}
+
+/// 录入路由器或随身 WiFi 后台显示的今天已用总量（字节）。
+///
+/// 「今天」按配置里的日界时刻划界，所以录入前先把日界同步进用量记录。
+#[tauri::command]
+pub async fn traffic_set_router_day(
+    state: S<'_>,
+    ssid: String,
+    bytes: u64,
+) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let ssid = ssid.trim().to_string();
+        if ssid.is_empty() {
+            return Err("网络名不能为空".to_string());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let reset = shared.platform.config().daily_reset_minutes();
+        let mut usage = shared.platform.usage().lock().unwrap();
+        usage.set_reset_minutes(reset);
+        usage.set_router_day(&ssid, bytes, now);
+        usage.save(shared.platform.usage_path())?;
+        Ok(serde_json::json!({
+            "ssid": ssid,
+            "bytes": bytes,
+            "effective_day_bytes": usage.day_usage_effective(&ssid, now),
+        }))
+    })
+    .await?
+}
+
+/// 清掉某个网络今天的路由器读数。
+#[tauri::command]
+pub async fn traffic_clear_router_day(
+    state: S<'_>,
+    ssid: String,
+) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let ssid = ssid.trim().to_string();
+        if ssid.is_empty() {
+            return Err("网络名不能为空".to_string());
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let reset = shared.platform.config().daily_reset_minutes();
+        let mut usage = shared.platform.usage().lock().unwrap();
+        usage.set_reset_minutes(reset);
+        let removed = usage.clear_router_day(&ssid, now);
+        usage.save(shared.platform.usage_path())?;
+        Ok(serde_json::json!({ "ssid": ssid, "removed": removed }))
     })
     .await?
 }

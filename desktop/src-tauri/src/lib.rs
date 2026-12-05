@@ -51,6 +51,10 @@ pub fn run() {
             commands::diag,
             commands::probe_settings,
             commands::traffic_reset,
+            commands::traffic_set_router,
+            commands::traffic_clear_router,
+            commands::traffic_set_router_day,
+            commands::traffic_clear_router_day,
         ])
         .run(tauri::generate_context!())
         .expect("启动 WiFiPilot 失败");
