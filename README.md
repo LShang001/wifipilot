@@ -103,7 +103,7 @@ go test ./internal/... ./cmd/...
 go build -o .\bin\wifipilot.exe ./cmd/wifipilot
 ```
 
-产物是 `bin\wifipilot.exe`，没有运行时依赖。覆盖正在运行的 exe 会终止托盘进程，重建前先停掉它。
+产物是 `bin\wifipilot.exe`，没有运行时依赖。覆盖正在运行的 exe 会终止托盘进程，重建前先停掉它。本地构建的 `wifipilot version` 显示 `dev`；版本号在打包时由 tag 注入，见下面的「自动构建与发布」。
 
 ### 桌面版
 
@@ -137,7 +137,7 @@ MSVC 工具链缺 `link.exe` 的机器（只装了 BuildTools）可以改用 gnu
 
 发版本的步骤：
 
-1. 把 `desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`、`desktop/package.json` 三处的 `version` 改成新版本。
+1. 把 `desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`、`desktop/package.json` 三处的 `version` 改成新版本。命令行版的版本号不用手改，工作流把 tag 写进二进制，构建后立刻核对 `wifipilot version` 与 tag 一致。
 2. 提交，打 tag：`git tag v0.3.1 && git push origin main v0.3.1`。tag 和 `tauri.conf.json` 的版本对不上会直接失败。
 3. 到仓库的 Actions 页看运行，完了在 Releases 页检查产物，没问题再 Publish。
 

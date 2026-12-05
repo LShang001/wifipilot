@@ -32,7 +32,9 @@ import (
 	"wifipilot/internal/wifi"
 )
 
-const version = "0.2.0"
+// version 由构建时注入：go build -ldflags "-X main.version=0.3.0"。
+// 未注入时为 dev，Release 工作流用 tag 填充。
+var version = "dev"
 
 var errTimeout = errors.New("the command did not finish within --timeout")
 

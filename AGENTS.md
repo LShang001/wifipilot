@@ -22,6 +22,7 @@ go test ./internal/... ./cmd/...
 go build -o .\bin\wifipilot.exe ./cmd/wifipilot
 ```
 
+`cmd/wifipilot/main.go` 的 `version` 是 `var version = "dev"`，靠 `-ldflags "-X main.version=X.Y.Z"` 注入，不要手改常量。
 只读自测（不会改网络）：`.\bin\wifipilot.exe status`、`scan`、`probe`、`rank`、`once`（不带 `--apply`）、`capabilities`。
 
 ### Tauri 桌面版
@@ -91,3 +92,5 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 - `[pit-007]` 探测器的 `block_on` 不能在另一个 tokio 运行时线程里调用 — 守护循环用阻塞的 `recv_timeout`，不用异步运行时
 - `[pit-008]` MinGW 链接器导出 cdylib 时会撞上 `export ordinal too large` — 桌面端只留 `rlib`
 - `[pit-009]` 前端快照每 10 秒刷新一次且 `snapshot.config` 每次都是新对象 — `useEffect([snapshot.config])` 会把正在编辑的草稿冲掉；改成 `useMemo(() => JSON.stringify(...))` 后按字符串比较，只在内容真变了时同步
+- `[pit-010]` 含中文的 `.ps1` 必须存成 UTF-8 带 BOM — Windows PowerShell 5.1 没有 BOM 时按系统代码页解析，本机 GBK 碰巧能过，CI runner 的 CP1252 直接 `ParserError: MissingArrayIndexExpression`；用 `[IO.File]::WriteAllText($p, $t, [Text.UTF8Encoding]::new($true))` 重写
+- `[pit-011]` 命令行版的 `version` 曾是写死的常量，Release 产物叫 v0.3.0 但 `wifipilot version` 报 0.2.0 — 改成 `var version = "dev"` 由 `-ldflags -X` 注入，工作流构建后立刻核对与 tag 一致

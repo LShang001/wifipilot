@@ -78,8 +78,12 @@ jobs:
         run: |
           go vet ./...
           go test ./internal/... ./cmd/...
-          New-Item -ItemType Directory -Force -Path out | Out-Null
-          go build -o "out/wifipilot-cli-${{ github.ref_name }}-windows-amd64.exe" ./cmd/wifipilot
+          New-Item -ItemType Directory -Force | Out-Null
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $exe = "out/wifipilot-cli-${{ github.ref_name }}-windows-amd64.exe"
+          go build -ldflags "-X main.version=$ver" -o $exe ./cmd/wifipilot
+          $got = (& "./$exe" --version).Trim()
+          if ($got -ne $ver) { throw "命令行版自报版本 '$got'，与 tag '$ver' 不一致" }
           Get-Item out\*.exe | Select-Object Name, Length
 
       # 设了 PFX 才导入；指纹和 PFX 对不上直接失败，别签出一个错的。
