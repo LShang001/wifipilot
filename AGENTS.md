@@ -40,6 +40,8 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 
 打包签名：`desktop/scripts/sign-windows.ps1`，由 `WIFIPILOT_SIGN_THUMBPRINT` 等环境变量驱动，不设指纹时跳过并照常打包。signCommand 的工作目录是 `desktop/src-tauri`，脚本路径要写成 `..\scripts\sign-windows.ps1`。在 PowerShell 7 的环境里打包时，脚本会剔除 PSModulePath 里的 PowerShell 7 模块目录，否则 Windows PowerShell 5.1 加载不了 `Cert:` 驱动与 `Get-AuthenticodeSignature`。
 
+自动构建：`.github/workflows/ci.yml`（push/PR 跑两套实现的测试）与 `release.yml`（推 `v*` tag 出草稿 Release）。runner 上用 MSVC 工具链（`RUSTUP_TOOLCHAIN` 覆盖 `rust-toolchain.toml` 的 gnu），发版前 `tauri.conf.json`、`Cargo.toml`、`package.json` 三处版本要一起改，tag 和 `tauri.conf.json` 不一致会失败。签名证书走三个 Secret（PFX base64、密码、指纹），见 `release.yml` 顶部注释。
+
 宣布完成前：跑完对应实现的三条命令，并确认 `git status` 里没有意外文件。
 
 ## 关键路径
@@ -58,6 +60,7 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 | `desktop/src-tauri/src/usage.rs` | 流量按网络、按日、按月累计，路由器口径与限额判定；日界由 `reset_minutes` 平移 |
 | `desktop/src-tauri/src/state.rs` | 守护循环、事件广播与命令之间的接线 |
 | `desktop/scripts/sign-windows.ps1` | 打包签名脚本，`tauri.conf.json` 的 `signCommand` 调用它 |
+| `.github/workflows/` | `ci.yml` 跑测试，`release.yml` 推 tag 出草稿 Release；改版本号要三处同步 |
 
 ## 原则
 

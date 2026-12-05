@@ -1,0 +1,63 @@
+name: CI
+
+# 每次 push 到 main 和每个 PR 都跑一遍两套实现的测试，不打包。
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一分支来了新提交就取消还没跑完的旧运行。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop:
+    name: 桌面版测试
+    runs-on: windows-latest
+    env:
+      # 本机因为缺 link.exe 用的是 gnu 工具链（见 desktop/rust-toolchain.toml），
+      # runner 有完整的 MSVC，按主流方式构建。RUSTUP_TOOLCHAIN 的优先级高于 toml 文件。
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+        working-directory: desktop
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - name: Rust 单测
+        run: cargo test --lib
+        working-directory: desktop/src-tauri
+
+      - name: 前端类型检查
+        run: pnpm typecheck
+        working-directory: desktop
+
+  cli:
+    name: Go 命令行版测试
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - run: go vet ./...
+      - run: go test ./internal/... ./cmd/...

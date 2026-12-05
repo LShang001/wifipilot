@@ -128,6 +128,21 @@ MSVC 工具链缺 `link.exe` 的机器（只装了 BuildTools）可以改用 gnu
 
 证书按指纹在 `CurrentUser\My` 与 `LocalMachine\My` 里找。脚本对每个待签文件（主程序、WebView2Loader.dll、NSIS 插件、安装包）签名后用 `signtool verify /pa` 复核，失败即中止打包。没有正式证书时不要设指纹，产物就是未签名的，功能不受影响。
 
+### 自动构建与发布
+
+仓库带两个 GitHub Actions 工作流，都在 Windows runner 上跑，用 MSVC 工具链：
+
+- `.github/workflows/ci.yml`：push 到 main 和每个 PR 跑两套实现的测试（Rust 单测、前端类型检查、`go vet` 与 `go test`），不打包。
+- `.github/workflows/release.yml`：推一个 `v*` 的 tag 就出一次 Release。先跑全部测试，再打桌面包和命令行版，挂到草稿 Release 上，验过再在页面上点 Publish。
+
+发版本的步骤：
+
+1. 把 `desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`、`desktop/package.json` 三处的 `version` 改成新版本。
+2. 提交，打 tag：`git tag v0.3.1 && git push origin main v0.3.1`。tag 和 `tauri.conf.json` 的版本对不上会直接失败。
+3. 到仓库的 Actions 页看运行，完了在 Releases 页检查产物，没问题再 Publish。
+
+签名密钥不在仓库里。买了证书后在仓库 Settings → Secrets and variables → Actions 里加三个 Secret：`WIFIPILOT_SIGN_PFX_BASE64`（PFX 文件的 base64）、`WIFIPILOT_SIGN_PFX_PASSWORD`、`WIFIPILOT_SIGN_THUMBPRINT`（指纹）。PFX 转 base64：`[Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))`。下一次打 tag 就会自动导入证书并签名；三个都没设就不签。
+
 ## 配置与日志
 
 - 配置：`%AppData%\wifipilot\config.json`，缺失时用内置默认值，首次运行不会自动生成；只有显式保存才会写出。

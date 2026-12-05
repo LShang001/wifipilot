@@ -1,0 +1,124 @@
+name: Release
+
+# 推一个 v 开头的 tag 就出一次 Release：先跑两套实现的测试，再打桌面包和命令行版，
+# 产物挂到 GitHub Release（先出草稿，验过再 Publish）。版本号以
+# desktop/src-tauri/tauri.conf.json 为准，tag 必须和它一致。
+#
+# 签名：在仓库 Settings → Secrets and variables → Actions 里设三个 Secret：
+#   WIFIPILOT_SIGN_PFX_BASE64     证书 PFX 文件的 base64（不会进日志，也不会落盘到仓库）
+#   WIFIPILOT_SIGN_PFX_PASSWORD   PFX 密码
+#   WIFIPILOT_SIGN_THUMBPRINT     证书 SHA1 指纹，传给 sign-windows.ps1
+# 可选 WIFIPILOT_SIGN_TIMESTAMP_URL（时间戳服务器）。三个都不设就跳过签名，打包照常成功。
+# runner 是一次性的，每次运行前把 PFX 导进 CurrentUser\My，跑完随虚拟机销毁。
+# 签名逻辑在 desktop/scripts/sign-windows.ps1，由 tauri.conf.json 的 signCommand 调用。
+on:
+  push:
+    tags: ['v*']
+
+jobs:
+  release:
+    name: 构建并发布
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      # 同 ci.yml：runner 有完整 MSVC，不用本机的 gnu 工具链。
+      RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
+      WIFIPILOT_SIGN_PFX_BASE64: ${{ secrets.WIFIPILOT_SIGN_PFX_BASE64 }}
+      WIFIPILOT_SIGN_PFX_PASSWORD: ${{ secrets.WIFIPILOT_SIGN_PFX_PASSWORD }}
+      WIFIPILOT_SIGN_THUMBPRINT: ${{ secrets.WIFIPILOT_SIGN_THUMBPRINT }}
+      WIFIPILOT_SIGN_TIMESTAMP_URL: ${{ secrets.WIFIPILOT_SIGN_TIMESTAMP_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.26.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: desktop/pnpm-lock.yaml
+
+      - run: pnpm install --frozen-lockfile
+        working-directory: desktop
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: tag 必须和 tauri.conf.json 的版本一致
+        shell: pwsh
+        run: |
+          $v = (Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ("v$v" -ne "${{ github.ref_name }}") {
+            throw "tag 是 ${{ github.ref_name }}，tauri.conf.json 写的是 $v，先对上再打 tag"
+          }
+          Write-Host "版本 $v"
+
+      - name: Rust 单测
+        run: cargo test --lib
+        working-directory: desktop/src-tauri
+
+      - name: 前端类型检查
+        run: pnpm typecheck
+        working-directory: desktop
+
+      - name: Go 命令行版测试并构建
+        shell: pwsh
+        run: |
+          go vet ./...
+          go test ./internal/... ./cmd/...
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          go build -o "out/wifipilot-cli-${{ github.ref_name }}-windows-amd64.exe" ./cmd/wifipilot
+          Get-Item out\*.exe | Select-Object Name, Length
+
+      # 设了 PFX 才导入；指纹和 PFX 对不上直接失败，别签出一个错的。
+      - name: 导入签名证书
+        if: ${{ env.WIFIPILOT_SIGN_PFX_BASE64 != '' }}
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'wifipilot-sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIFIPILOT_SIGN_PFX_BASE64))
+          $secure = ConvertTo-SecureString $env:WIFIPILOT_SIGN_PFX_PASSWORD -AsPlainText -Force
+          $cert = Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $secure
+          Remove-Item $pfx
+          if ([string]::IsNullOrWhiteSpace($env:WIFIPILOT_SIGN_THUMBPRINT)) {
+            throw '设了 WIFIPILOT_SIGN_PFX_BASE64 但没设 WIFIPILOT_SIGN_THUMBPRINT'
+          }
+          if ($cert.Thumbprint -ne ($env:WIFIPILOT_SIGN_THUMBPRINT -replace '\s', '').ToUpperInvariant()) {
+            throw "PFX 的指纹是 $($cert.Thumbprint)，WIFIPILOT_SIGN_THUMBPRINT 是 $env:WIFIPILOT_SIGN_THUMBPRINT"
+          }
+          Write-Host "已导入 $($cert.Subject)，到期 $($cert.NotAfter)"
+
+      # 先出草稿 Release，产物验过再在页面上点 Publish。
+      - name: 桌面版打包
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: desktop
+          tagName: ${{ github.ref_name }}
+          releaseName: 'WiFiPilot v__VERSION__'
+          releaseBody: |
+            两个产物，按需下载：
+
+            - WiFiPilot_<版本>_x64-setup.exe：桌面版安装包（托盘、设置窗口、流量统计），需要 WebView2，Windows 10/11 自带
+            - wifipilot-cli-<tag>-windows-amd64.exe：命令行版，单文件零依赖
+          releaseDraft: true
+          prerelease: false
+          args: --bundles nsis
+
+      - name: 命令行版挂到同一个 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" "out/wifipilot-cli-${{ github.ref_name }}-windows-amd64.exe"
