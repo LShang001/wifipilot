@@ -437,6 +437,16 @@ fn normalize(ssid: &str) -> String {
     ssid.trim().to_lowercase()
 }
 
+/// 界面与日志里用的中文状态名。
+fn health_cn(h: Health) -> &'static str {
+    match h {
+        Health::Healthy => "有网",
+        Health::Degraded => "很慢",
+        Health::Failed => "断网",
+        Health::Unknown => "未知",
+    }
+}
+
 fn clamp01(v: f64) -> f64 {
     if v < 0.0 {
         0.0
@@ -622,7 +632,7 @@ impl Controller {
             let candidates = self.rank(&st, &cur, now);
             return Decision {
                 sample: Some(sample.clone()),
-                reason: format!("网络 {cur} 状态为 {}，保持不动", sample.health.as_str()),
+                reason: format!("网络 {cur} 状态为 {}，保持不动", health_cn(sample.health)),
                 candidates,
                 ..Default::default()
             };
