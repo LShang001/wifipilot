@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     给 wifipilot 的 Windows 产物做 Authenticode 签名。
 

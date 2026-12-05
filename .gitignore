@@ -9,3 +9,6 @@
 
 # 本机环境与工具配置说明，只在本地读取，不进版本控制
 /LOCAL_ENV.md
+
+# 本机构建缓存（Go 的 GOPATH/GOCACHE、pnpm store），不进版本控制
+/.cache/
