@@ -78,7 +78,7 @@ jobs:
         run: |
           go vet ./...
           go test ./internal/... ./cmd/...
-          New-Item -ItemType Directory -Force | Out-Null
+          New-Item -ItemType Directory -Force -Path out | Out-Null
           $ver = "${{ github.ref_name }}".TrimStart('v')
           $exe = "out/wifipilot-cli-${{ github.ref_name }}-windows-amd64.exe"
           go build -ldflags "-X main.version=$ver" -o $exe ./cmd/wifipilot
