@@ -169,11 +169,47 @@ pub fn default_path() -> PathBuf {
     }
 }
 
-/// 日志放在本地目录：机器相关且不断增长，不该跟着漫游目录同步到别的机器。
+/// 日志目录。原来放在 %LocalAppData%\wifipilot\logs，但桌面版的安装目录也叫
+/// %LocalAppData%\WiFiPilot，Windows 路径不分大小写，日志就落进了程序目录，
+/// 卸载时容易被一起删掉。挪到 %AppData%\wifipilot\logs，和配置同根。
 pub fn default_log_path() -> PathBuf {
-    match std::env::var("LOCALAPPDATA") {
+    match std::env::var("APPDATA") {
         Ok(dir) => PathBuf::from(dir).join("wifipilot").join("logs").join("wifipilot.jsonl"),
         Err(_) => PathBuf::from("wifipilot.jsonl"),
+    }
+}
+
+/// 旧版日志路径，只用于把历史日志搬一次。
+pub fn legacy_log_path() -> Option<PathBuf> {
+    match std::env::var("LOCALAPPDATA") {
+        Ok(dir) => Some(PathBuf::from(dir).join("wifipilot").join("logs").join("wifipilot.jsonl")),
+        Err(_) => None,
+    }
+}
+
+/// 把旧位置的日志搬到新位置。新文件已存在时不覆盖；搬完删掉旧文件，
+/// 旧目录空了就一并删掉，免得在安装目录里留个空壳。
+pub fn migrate_legacy_log() {
+    let Some(old) = legacy_log_path() else { return };
+    migrate_log_file(&old, &default_log_path());
+}
+
+/// 迁移的实际动作。拆出来是为了能在测试里直接喂两个临时路径。
+fn migrate_log_file(old: &Path, new: &Path) {
+    if new.exists() || !old.exists() {
+        return;
+    }
+    if let Some(dir) = new.parent() {
+        if fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    if fs::rename(old, new).is_err() && fs::copy(old, new).is_err() {
+        return;
+    }
+    let _ = fs::remove_file(old);
+    if let Some(dir) = old.parent() {
+        let _ = fs::remove_dir(dir);
     }
 }
 
@@ -434,5 +470,55 @@ mod tests {
         assert_eq!(f.daily_reset_time, "00:00");
         assert_eq!(f.daily_reset_minutes(), 0);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn migrates_legacy_log_and_removes_empty_dir() {
+        let root = std::env::temp_dir().join("wifipilot-log-migrate");
+        let _ = fs::remove_dir_all(&root);
+        let old_dir = root.join("local").join("logs");
+        let new_path = root.join("roaming").join("logs").join("wifipilot.jsonl");
+        fs::create_dir_all(&old_dir).unwrap();
+        let old_path = old_dir.join("wifipilot.jsonl");
+        fs::write(&old_path, b"{\"kind\":\"update\"}\n").unwrap();
+
+        migrate_log_file(&old_path, &new_path);
+
+        assert_eq!(fs::read(&new_path).unwrap(), b"{\"kind\":\"update\"}\n");
+        assert!(!old_path.exists());
+        assert!(!old_dir.exists(), "旧目录空了要一起删掉");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_keeps_existing_new_log_untouched() {
+        let root = std::env::temp_dir().join("wifipilot-log-migrate-keep");
+        let _ = fs::remove_dir_all(&root);
+        let old_path = root.join("local").join("wifipilot.jsonl");
+        let new_path = root.join("roaming").join("wifipilot.jsonl");
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(new_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, b"old\n").unwrap();
+        fs::write(&new_path, b"new\n").unwrap();
+
+        migrate_log_file(&old_path, &new_path);
+
+        assert_eq!(fs::read(&new_path).unwrap(), b"new\n", "不能覆盖已有日志");
+        assert_eq!(fs::read(&old_path).unwrap(), b"old\n", "旧文件也不动");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_does_nothing_when_legacy_missing() {
+        let root = std::env::temp_dir().join("wifipilot-log-migrate-none");
+        let _ = fs::remove_dir_all(&root);
+        let old_path = root.join("local").join("wifipilot.jsonl");
+        let new_path = root.join("roaming").join("logs").join("wifipilot.jsonl");
+
+        migrate_log_file(&old_path, &new_path);
+
+        assert!(!new_path.exists(), "没有旧日志就别建空文件");
+        assert!(!new_path.parent().unwrap().exists(), "也别建空目录");
+        let _ = fs::remove_dir_all(&root);
     }
 }

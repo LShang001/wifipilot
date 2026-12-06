@@ -98,3 +98,4 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 - `[pit-010]` 含中文的 `.ps1` 必须存成 UTF-8 带 BOM — Windows PowerShell 5.1 没有 BOM 时按系统代码页解析，本机 GBK 碰巧能过，CI runner 的 CP1252 直接 `ParserError: MissingArrayIndexExpression`；用 `[IO.File]::WriteAllText($p, $t, [Text.UTF8Encoding]::new($true))` 重写
 - `[pit-011]` 命令行版的 `version` 曾是写死的常量，Release 产物叫 v0.3.0 但 `wifipilot version` 报 0.2.0 — 改成 `var version = "dev"` 由 `-ldflags -X` 注入，工作流构建后立刻核对与 tag 一致
 - `[pit-012]` 本机 gnu 工具链编出的桌面版动态依赖 `WebView2Loader.dll`（MSVC 是静态链接，CI 产物没这问题）— 从 pwsh 启动能跑是因为环境能解析到它，用 WMI 或开机自启启动时找不到 DLL 就静默退出、无崩溃事件、日志一行不写；本机验证要把 `target\release\WebView2Loader.dll` 一起放到 exe 旁边
+- `[pit-013]` 桌面版日志默认路径与安装目录撞车 — 日志写 `%LocalAppData%\wifipilot\logs`，NSIS 把程序装到 `%LocalAppData%\WiFiPilot`，Windows 路径不分大小写，日志直接落进安装目录、卸载时会被连带删掉；0.3.2 起日志改到 `%AppData%\wifipilot\logs`，启动时 `config::migrate_legacy_log()` 搬一次旧日志。改任何 `%LocalAppData%` 下的默认路径前先核对安装目录

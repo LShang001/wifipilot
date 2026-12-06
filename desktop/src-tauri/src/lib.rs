@@ -25,6 +25,8 @@ pub fn run() {
         // 只用它的签名校验与安装器启动；前端不直接调它，更新入口在 update.rs。
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            // 先把旧位置的日志搬走，再启动守护循环，免得它先在新位置建出空文件。
+            config::migrate_legacy_log();
             let shared = state::Shared::start(app.handle().clone(), config::default_path())?;
             let updater = update::start(app.handle().clone(), shared.clone());
             app.manage(shared);

@@ -155,7 +155,7 @@ Publish 草稿 Release 之前，`releases/latest/download/latest.json` 拿不到
 
 - 配置：`%AppData%\wifipilot\config.json`，缺失时用内置默认值，首次运行不会自动生成；只有显式保存才会写出。
 - 流量统计：`%AppData%\wifipilot\traffic.json`，每日明细留 60 天，每月汇总留 12 个月，路由器读数随对应周期一起清理。
-- 日志：`%LocalAppData%\wifipilot\logs\wifipilot.jsonl`，JSON Lines，5 MB 轮转，保留 `.1`~`.3`。
+- 日志：桌面版 `%AppData%\wifipilot\logs\wifipilot.jsonl`，命令行版 `%LocalAppData%\wifipilot\logs\wifipilot.jsonl`，都是 JSON Lines，5 MB 轮转，保留 `.1`~`.3`。桌面版从 0.3.2 起把日志从 LocalAppData 挪到 AppData：安装目录本身就是 `%LocalAppData%\WiFiPilot`，路径不分大小写，日志原先落进了程序目录。老版本留下的日志会在首次启动时自动搬过去。
 - 写配置是原子的（临时文件加重命名），中途崩溃不会留下半截 JSON。
 - 改配置后托盘会重载，只有无线网卡匹配需要重启。
 
