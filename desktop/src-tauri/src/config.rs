@@ -69,6 +69,9 @@ pub struct File {
     /// 运营商或随身 WiFi 的日租不一定从零点起算，这里跟着它对齐。
     #[serde(default = "d_daily_reset_time")]
     pub daily_reset_time: String,
+    /// 发现新版本时自动下载、验签、覆盖安装并重启。关掉后只在设置页和通知里提示。
+    #[serde(default = "d_true")]
+    pub auto_update: bool,
 }
 
 /// 某个网络的流量限额。
@@ -153,6 +156,7 @@ impl Default for File {
             log_path: String::new(),
             traffic_quotas: Vec::new(),
             daily_reset_time: d_daily_reset_time(),
+            auto_update: true,
         }
     }
 }

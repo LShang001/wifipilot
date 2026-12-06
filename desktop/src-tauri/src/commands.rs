@@ -11,8 +11,10 @@ use tauri::State;
 
 use crate::config;
 use crate::state::Shared;
+use crate::update::Updater;
 
 type S<'a> = State<'a, Arc<Shared>>;
+type U<'a> = State<'a, Arc<Updater>>;
 
 fn blocking<F, T>(f: F) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, String>> + Send>>
 where
@@ -26,10 +28,28 @@ where
     })
 }
 
-/// 一次性拿到界面需要的全部状态。
+/// 一次性拿到界面需要的全部状态，外加更新线程的状态。
 #[tauri::command]
-pub fn snapshot(state: S) -> serde_json::Value {
-    state.snapshot()
+pub fn snapshot(state: S, upd: U) -> serde_json::Value {
+    let mut v = state.snapshot();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("update".to_string(), serde_json::to_value(upd.status()).unwrap_or_default());
+    }
+    v
+}
+
+/// 立刻查一次新版本。只查不装，结果走 `update` 事件和快照回来。
+#[tauri::command]
+pub fn update_check(upd: U) {
+    upd.trigger();
+}
+
+/// 现在就更新：查、下载、验签、安装、重启，不等周期也不看自动更新开关。
+/// 真正的安装在阻塞线程里跑，命令立刻返回，进度走 `update` 事件。
+#[tauri::command]
+pub fn update_install(app: tauri::AppHandle, upd: U) {
+    let upd = upd.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || upd.install_now(&app));
 }
 
 /// 当前连接、射频、一次探测、探测源地址与是否有隧道网卡。

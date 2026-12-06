@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "WiFiPilot",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "identifier": "dev.wifipilot.desktop",
   "build": {
     "frontendDist": "../dist",
@@ -28,8 +28,20 @@
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "updater": {
+      "endpoints": [
+        "https://github.com/LShang001/wifipilot/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDdFQ0NFMzkwMDJDQTU5NDYKUldSR1djb0NrT1BNZm9MM0x3eVU5Q0RzejRxNlZWenRnMktmMXBWbThYaGRWWDByc0l3YXpLTnMK",
+      "windows": {
+        "installMode": "passive"
+      }
+    }
+  },
   "bundle": {
     "active": false,
+    "createUpdaterArtifacts": true,
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "windows": {
       "signCommand": {

@@ -139,6 +139,29 @@ export interface ConfigFile {
   traffic_quotas: NetworkQuota[];
   /** 日限额每天清零的时刻，「HH:MM」。 */
   daily_reset_time: string;
+  /** 发现新版本时自动下载、验签、覆盖安装并重启。 */
+  auto_update: boolean;
+}
+
+/** 更新线程现在在干什么。 */
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "up_to_date"
+  | "available"
+  | "downloading"
+  | "installing"
+  | "failed";
+
+export interface UpdateStatus {
+  phase: UpdatePhase;
+  current_version: string;
+  available_version: string | null;
+  notes: string | null;
+  checked_at_ms: number | null;
+  downloaded_bytes: number | null;
+  total_bytes: number | null;
+  error: string | null;
 }
 
 export interface NetworkQuota {
@@ -203,6 +226,7 @@ export interface Snapshot {
   tunnel_up: boolean;
   traffic: Traffic;
   uptime_ms: number;
+  update: UpdateStatus;
 }
 
 export interface Connection {
@@ -301,6 +325,10 @@ export const api = {
     }),
   trafficClearRouterDay: (ssid: string) =>
     invoke<{ ssid: string; removed: boolean }>("traffic_clear_router_day", { ssid }),
+  /** 让更新线程立刻查一次，只查不装。 */
+  updateCheck: () => invoke<void>("update_check"),
+  /** 查、下载、验签、安装、重启一条龙，不等周期也不看自动更新开关。 */
+  updateInstall: () => invoke<void>("update_install"),
 };
 
 // ------------------------------------------------------------ 显示映射 ---
@@ -369,4 +397,14 @@ export const scorePartLabel: Record<string, string> = {
   signal: "信号",
   band: "频段",
   penalty: "失败惩罚",
+};
+
+export const updatePhaseLabel: Record<UpdatePhase, string> = {
+  idle: "等待首次检查",
+  checking: "正在检查",
+  up_to_date: "已是最新",
+  available: "有新版本",
+  downloading: "正在下载",
+  installing: "正在安装",
+  failed: "检查失败",
 };

@@ -1,6 +1,6 @@
 [package]
 name = "wifipilot-desktop"
-version = "0.3.0"
+version = "0.3.1"
 description = "WiFi 没网时自动换网的桌面端"
 edition = "2021"
 
@@ -13,10 +13,17 @@ crate-type = ["rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+# 打正式包时走内嵌的前端资源，而不是 tauri.conf.json 里的 devUrl。
+# `pnpm tauri build` 会自动带上；直接 `cargo build --release` 必须手动加
+# `--features custom-protocol`，否则打开的是 localhost:1420 的错误页。
+custom-protocol = ["tauri/custom-protocol"]
+
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-notification = "2"
 tauri-plugin-autostart = "2"
+tauri-plugin-updater = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

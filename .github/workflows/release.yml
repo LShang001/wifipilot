@@ -11,6 +11,14 @@ name: Release
 # 可选 WIFIPILOT_SIGN_TIMESTAMP_URL（时间戳服务器）。三个都不设就跳过签名，打包照常成功。
 # runner 是一次性的，每次运行前把 PFX 导进 CurrentUser\My，跑完随虚拟机销毁。
 # 签名逻辑在 desktop/scripts/sign-windows.ps1，由 tauri.conf.json 的 signCommand 调用。
+#
+# 自动更新：桌面版每次打包同时产出自更新用的 setup.exe.sig 与 latest.json，
+# 用 tauri 的 minisign 密钥签，公钥编在 tauri.conf.json 的 plugins.updater.pubkey 里。
+# 私钥与密码放在两个 Secret（丢了就再也发不了自动更新，本机备份位置见 LOCAL_ENV.md）：
+#   TAURI_SIGNING_PRIVATE_KEY            私钥文件内容（一行 base64）
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD   私钥密码
+# 这两个 Secret 是必需的：tauri.conf.json 里 createUpdaterArtifacts 为 true，没有私钥打包直接失败，
+# 免得产出一个装不上更新的包。
 on:
   push:
     tags: ['v*']
@@ -28,6 +36,8 @@ jobs:
       WIFIPILOT_SIGN_PFX_PASSWORD: ${{ secrets.WIFIPILOT_SIGN_PFX_PASSWORD }}
       WIFIPILOT_SIGN_THUMBPRINT: ${{ secrets.WIFIPILOT_SIGN_THUMBPRINT }}
       WIFIPILOT_SIGN_TIMESTAMP_URL: ${{ secrets.WIFIPILOT_SIGN_TIMESTAMP_URL }}
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
     steps:
       - uses: actions/checkout@v7
@@ -105,22 +115,28 @@ jobs:
           Write-Host "已导入 $($cert.Subject)，到期 $($cert.NotAfter)"
 
       # 先出草稿 Release，产物验过再在页面上点 Publish。
+      # 桌面包带自更新元数据：tauri-action 看到 TAURI_SIGNING_PRIVATE_KEY 就会签 setup.exe，
+      # 再把 latest.json 和 setup.exe.sig 一起传上去，桌面版靠它们检查和校验更新。
       - name: 桌面版打包
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: desktop
           tagName: ${{ github.ref_name }}
           releaseName: 'WiFiPilot v__VERSION__'
           releaseBody: |
-            两个产物，按需下载：
+            三个产物：
 
             - WiFiPilot_<版本>_x64-setup.exe：桌面版安装包（托盘、设置窗口、流量统计），需要 WebView2，Windows 10/11 自带
             - wifipilot-cli-<tag>-windows-amd64.exe：命令行版，单文件零依赖
+            - latest.json 与 setup.exe.sig：桌面版自动更新用的清单和签名，装了旧版的会自己拉，手动下载不用管
           releaseDraft: true
           prerelease: false
           args: --bundles nsis
+          updaterJsonPreferNsis: true
 
       - name: 命令行版挂到同一个 Release
         shell: pwsh

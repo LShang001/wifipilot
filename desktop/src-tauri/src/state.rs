@@ -271,7 +271,7 @@ pub struct Shared {
     pub usage_ticks: Mutex<u32>,
 }
 
-fn emit(app: &AppHandle, event: &str, data: serde_json::Value) {
+pub(crate) fn emit(app: &AppHandle, event: &str, data: serde_json::Value) {
     let _ = app.emit(STREAM_EVENT, serde_json::json!({ "event": event, "data": data }));
 }
 
@@ -477,6 +477,19 @@ impl Shared {
                     "message": format!("流量统计落盘失败：{e}"),
                 }));
             }
+        }
+    }
+
+    /// 把流量统计立刻落盘并记下关机。安装更新前调用：进程马上要被替换掉，
+    /// 不落盘的话最近半分钟的流量就丢了。
+    pub fn flush_usage(&self) {
+        let mut usage = self.platform.usage().lock().unwrap();
+        usage.prune();
+        if let Err(e) = usage.save(self.platform.usage_path()) {
+            self.log.write(serde_json::json!({
+                "kind": "traffic_error",
+                "message": format!("更新前落盘流量统计失败：{e}"),
+            }));
         }
     }
 

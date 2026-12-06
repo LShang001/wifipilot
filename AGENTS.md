@@ -5,7 +5,7 @@ Windows 上「WiFi 没网时自动换到另一个可用 WiFi」的工具。仓�
 - `cmd/`、`internal/` — Go 命令行版：单文件产物、零外部依赖，托盘、设置窗口、WLAN 与截图全部用 `syscall` 直连 Win32。
 - `desktop/` — Tauri 桌面版：纯 Rust 重写策略内核与无线层，React + TypeScript + Tailwind 界面。
 
-成熟度：原型。策略内核、CLI、托盘、桌面界面都已实现，**真实切换尚未在真机上做过完整验证**。
+成熟度：原型。策略内核、CLI、托盘、桌面界面都已实现。真机上只跑通了「断网后自动切换」一条路径（2026-12-06 日志里两次切到 MF650-5G 并验证联网），回切与流量超限等场景仍未实测。
 
 本机环境与工具配置（Go 路径、Rust 工具链、镜像源、启动命令）写在仓库根的 `LOCAL_ENV.md` 里。那份文档只在本机存在、不进版本控制，clone 下来的仓库没有它；本文件里的命令是通用写法，两边不一致时以 `LOCAL_ENV.md` 为准。
 
@@ -41,6 +41,8 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 
 打包签名：`desktop/scripts/sign-windows.ps1`，由 `WIFIPILOT_SIGN_THUMBPRINT` 等环境变量驱动，不设指纹时跳过并照常打包。signCommand 的工作目录是 `desktop/src-tauri`，脚本路径要写成 `..\scripts\sign-windows.ps1`。在 PowerShell 7 的环境里打包时，脚本会剔除 PSModulePath 里的 PowerShell 7 模块目录，否则 Windows PowerShell 5.1 加载不了 `Cert:` 驱动与 `Get-AuthenticodeSignature`。
 
+更新签名：`tauri.conf.json` 的 `createUpdaterArtifacts` 让打包顺带产出现代码的 `latest.json` 与 `.sig`，这一步要 minisign 私钥，从环境变量 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 读（本机路径见 `LOCAL_ENV.md`，CI 走同名 Secret）。两个变量没设时 `pnpm tauri build` 直接失败，不会产出一个装不上更新的安装包；只跑 `cargo build` 不受影响。
+
 自动构建：`.github/workflows/ci.yml`（push/PR 跑两套实现的测试）与 `release.yml`（推 `v*` tag 出草稿 Release）。runner 上用 MSVC 工具链（`RUSTUP_TOOLCHAIN` 覆盖 `rust-toolchain.toml` 的 gnu），发版前 `tauri.conf.json`、`Cargo.toml`、`package.json` 三处版本要一起改，tag 和 `tauri.conf.json` 不一致会失败。签名证书走三个 Secret（PFX base64、密码、指纹），见 `release.yml` 顶部注释。
 
 宣布完成前：跑完对应实现的三条命令，并确认 `git status` 里没有意外文件。
@@ -60,6 +62,7 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 | `desktop/src-tauri/src/traffic.rs` | 网卡字节计数（GetIfTable2），按接口 GUID 精确匹配 |
 | `desktop/src-tauri/src/usage.rs` | 流量按网络、按日、按月累计，路由器口径与限额判定；日界由 `reset_minutes` 平移 |
 | `desktop/src-tauri/src/state.rs` | 守护循环、事件广播与命令之间的接线 |
+| `desktop/src-tauri/src/update.rs` | 自动更新线程：定时查 Release、验签、安装前落盘流量；公钥在 `tauri.conf.json` |
 | `desktop/scripts/sign-windows.ps1` | 打包签名脚本，`tauri.conf.json` 的 `signCommand` 调用它 |
 | `.github/workflows/` | `ci.yml` 跑测试，`release.yml` 推 tag 出草稿 Release；改版本号要三处同步 |
 
@@ -67,7 +70,7 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 
 1. **Go 版零外部依赖** — 只用标准库与 `syscall`；需要新能力时先确认 Win32 直接做不到。Rust 版只引 Tauri、tokio、reqwest、serde、chrono、png。
 2. **只读优先** — 未获用户批准，不运行会改变网络或系统状态的命令（`once --apply`、`switch`、`autostart enable|disable`、`run`、`tray`）。
-3. **信任面** — 不做遥测、不静默自更新、不读取或传输 WiFi 密码、不删除 MOTW；设置窗口不监听任何端口。
+3. **信任面** — 不做遥测、不读取或传输 WiFi 密码、不删除 MOTW；设置窗口不监听任何端口。自动更新只从本仓库 Release 拉签名包（公钥编在 `tauri.conf.json`，验不过不装），不做别的联网。
 4. **改后必验** — 改代码后跑 `vet`/`test`（或 `cargo test`）；改界面后截图确认。
 
 ## 边界
@@ -94,3 +97,4 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 - `[pit-009]` 前端快照每 10 秒刷新一次且 `snapshot.config` 每次都是新对象 — `useEffect([snapshot.config])` 会把正在编辑的草稿冲掉；改成 `useMemo(() => JSON.stringify(...))` 后按字符串比较，只在内容真变了时同步
 - `[pit-010]` 含中文的 `.ps1` 必须存成 UTF-8 带 BOM — Windows PowerShell 5.1 没有 BOM 时按系统代码页解析，本机 GBK 碰巧能过，CI runner 的 CP1252 直接 `ParserError: MissingArrayIndexExpression`；用 `[IO.File]::WriteAllText($p, $t, [Text.UTF8Encoding]::new($true))` 重写
 - `[pit-011]` 命令行版的 `version` 曾是写死的常量，Release 产物叫 v0.3.0 但 `wifipilot version` 报 0.2.0 — 改成 `var version = "dev"` 由 `-ldflags -X` 注入，工作流构建后立刻核对与 tag 一致
+- `[pit-012]` 本机 gnu 工具链编出的桌面版动态依赖 `WebView2Loader.dll`（MSVC 是静态链接，CI 产物没这问题）— 从 pwsh 启动能跑是因为环境能解析到它，用 WMI 或开机自启启动时找不到 DLL 就静默退出、无崩溃事件、日志一行不写；本机验证要把 `target\release\WebView2Loader.dll` 一起放到 exe 旁边

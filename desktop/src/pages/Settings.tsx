@@ -5,10 +5,44 @@ import {
   requestPermission,
   sendNotification,
 } from "@tauri-apps/plugin-notification";
-import { Bell, Copy, Download, FolderOpen, Moon, Power, Sun, Upload } from "lucide-react";
+import { Bell, Copy, Download, FolderOpen, Moon, Power, RefreshCw, Sun, Upload } from "lucide-react";
 
-import { api, type ConfigFile, type Snapshot } from "@/lib/api";
+import {
+  api,
+  type ConfigFile,
+  type Snapshot,
+  type UpdateStatus,
+  updatePhaseLabel,
+} from "@/lib/api";
 import { Badge, Button, Card, CardHeader, Field, SegmentedControl, Textarea } from "@/components/ui";
+
+/** 把字节数写成 MB，给下载进度用。 */
+function mb(bytes: number | null): string {
+  return bytes === null ? "?" : `${(bytes / 1_000_000).toFixed(1)} MB`;
+}
+
+/** 更新状态一行说明。 */
+function updateSummary(u: UpdateStatus): string {
+  const checked = u.checked_at_ms
+    ? new Date(u.checked_at_ms).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })
+    : "";
+  switch (u.phase) {
+    case "idle":
+      return "启动一分半后自动检查，之后每六小时一次";
+    case "checking":
+      return "正在向 GitHub 查询…";
+    case "up_to_date":
+      return `已是最新（${checked} 检查过）`;
+    case "available":
+      return `发现 v${u.available_version}`;
+    case "downloading":
+      return `正在下载 v${u.available_version}：${mb(u.downloaded_bytes)} / ${mb(u.total_bytes)}`;
+    case "installing":
+      return `正在安装 v${u.available_version}，完成后自动重启`;
+    case "failed":
+      return `${u.error ?? "未知错误"}；三十分钟后重试`;
+  }
+}
 
 interface Props {
   snapshot: Snapshot;
@@ -22,6 +56,10 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
   const [notifyOk, setNotifyOk] = useState(false);
   const [importText, setImportText] = useState("");
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  const update = snapshot.update;
+  // 这几个阶段里别再点按钮，线程正忙着。
+  const updateBusy =
+    update.phase === "checking" || update.phase === "downloading" || update.phase === "installing";
 
   useEffect(() => {
     isEnabled()
@@ -38,6 +76,17 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
       else await disable();
       setAutostart(await isEnabled());
       setMessage({ tone: "ok", text: on ? "已设置开机自启" : "已取消开机自启" });
+    } catch (e) {
+      setMessage({ tone: "err", text: String(e) });
+    }
+  };
+
+  /** 自动更新开关落在配置文件里，下次检查时生效。 */
+  const toggleAutoUpdate = async (on: boolean) => {
+    try {
+      await api.configSave({ ...snapshot.config, auto_update: on });
+      setMessage({ tone: "ok", text: on ? "已开启自动更新" : "已关闭自动更新，发现新版本只提示" });
+      onRefresh();
     } catch (e) {
       setMessage({ tone: "err", text: String(e) });
     }
@@ -139,6 +188,44 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
       </Card>
 
       <Card>
+        <CardHeader title="软件更新" description="只从本项目的 GitHub Release 拉签名包，签名不对不装" />
+        <div className="divide-y divide-zinc-100 px-5 pb-2 dark:divide-zinc-800/70">
+          <Field label="自动更新" hint="发现新版本就下载、验签、覆盖安装，装完自动重启。关掉后只提示，等你手动点。">
+            <Button
+              size="sm"
+              variant={snapshot.config.auto_update ? "secondary" : "primary"}
+              onClick={() => toggleAutoUpdate(!snapshot.config.auto_update)}
+            >
+              <RefreshCw className="size-3.5" />
+              {snapshot.config.auto_update ? "已开启" : "开启"}
+            </Button>
+          </Field>
+          <Field
+            label={`当前版本 v${update.current_version}`}
+            hint={`${updatePhaseLabel[update.phase]}：${updateSummary(update)}`}
+          >
+            <div className="flex gap-2">
+              {update.phase === "available" && (
+                <Button size="sm" variant="primary" onClick={() => api.updateInstall()} disabled={updateBusy}>
+                  <Download className="size-3.5" />
+                  更新到 v{update.available_version}
+                </Button>
+              )}
+              <Button size="sm" variant="secondary" onClick={() => api.updateCheck()} disabled={updateBusy}>
+                <RefreshCw className={`size-3.5 ${update.phase === "checking" ? "animate-spin" : ""}`} />
+                检查更新
+              </Button>
+            </div>
+          </Field>
+          {update.phase === "available" && update.notes && (
+            <div className="py-3 text-xs leading-relaxed whitespace-pre-wrap text-zinc-500 dark:text-zinc-400">
+              {update.notes}
+            </div>
+          )}
+        </div>
+      </Card>
+
+      <Card>
         <CardHeader title="文件位置" description="配置与日志都在本机，不上传任何数据" />
         <div className="space-y-3 px-5 pb-5">
           <div className="flex items-center justify-between gap-4 rounded-lg border border-zinc-200/70 px-3 py-2.5 dark:border-zinc-800/70">
@@ -203,8 +290,9 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
 
       <Card className="p-5">
         <div className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-          WiFiPilot 只在本机运行：不联网遥测、不自动更新、不读取或传输 WiFi 密码，
-          设置界面也不监听任何端口。切换网络用的是系统已保存的配置。
+          WiFiPilot 只在本机运行：不联网遥测、不读取或传输 WiFi 密码，设置界面也不监听任何端口。
+          唯一的外部请求是查本项目的 GitHub Release 有没有新版本，更新包带签名，验不过不装。
+          切换网络用的是系统已保存的配置。
         </div>
       </Card>
     </div>

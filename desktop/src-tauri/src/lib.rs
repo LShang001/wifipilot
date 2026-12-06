@@ -9,6 +9,7 @@ pub mod probe;
 pub mod state;
 pub mod traffic;
 pub mod tray;
+pub mod update;
 pub mod usage;
 pub mod wifi;
 
@@ -21,9 +22,13 @@ pub fn run() {
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
+        // 只用它的签名校验与安装器启动；前端不直接调它，更新入口在 update.rs。
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let shared = state::Shared::start(app.handle().clone(), config::default_path())?;
+            let updater = update::start(app.handle().clone(), shared.clone());
             app.manage(shared);
+            app.manage(updater);
             tray::setup(app.handle())?;
             Ok(())
         })
@@ -55,6 +60,8 @@ pub fn run() {
             commands::traffic_clear_router,
             commands::traffic_set_router_day,
             commands::traffic_clear_router_day,
+            commands::update_check,
+            commands::update_install,
         ])
         .run(tauri::generate_context!())
         .expect("启动 WiFiPilot 失败");

@@ -15,7 +15,7 @@ import {
   Wifi,
 } from "lucide-react";
 
-import { api, healthLabel, type Health, type PolicyEvent, type Snapshot } from "@/lib/api";
+import { api, healthLabel, type Health, type PolicyEvent, type Snapshot, type UpdateStatus } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { useStream } from "@/hooks/useStream";
 import { Badge, Button, HealthDot, IconButton, Switch, healthTone } from "@/components/ui";
@@ -97,6 +97,10 @@ export default function App() {
         const events = [...prev.events, e].slice(-500);
         return { ...prev, events };
       });
+    } else if (event === "update") {
+      // 更新线程每变一次状态就推一份完整的 UpdateStatus，直接替换即可。
+      const update = data as UpdateStatus;
+      setSnapshot((prev) => (prev ? { ...prev, update } : prev));
     }
   });
 
