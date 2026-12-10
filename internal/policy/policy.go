@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -227,6 +228,17 @@ func (c *Controller) Tick(dryRun bool) Decision {
 		return Decision{Reason: msg}
 	}
 
+	if dryRun && c.pending != nil {
+		return Decision{Reason: "dry-run: automatic verification is pending for " + c.pending.target}
+	}
+	cur := st.Current
+	if c.current != cur || !st.RadioOn {
+		if previous := c.stats[normalize(c.current)]; previous != nil {
+			previous.healthySince = time.Time{}
+		}
+	}
+	c.current = cur
+
 	if !st.RadioOn {
 		d := Decision{Action: ActionRadioOn, Reason: "wi-fi radio is off"}
 		if !dryRun {
@@ -251,13 +263,13 @@ func (c *Controller) Tick(dryRun bool) Decision {
 		}
 	}
 
-	cur := st.Current
-	c.current = cur
-
 	if cur == "" {
 		c.suspended = false
 		if !c.cfg.RecoverDisconnected {
 			return Decision{Action: ActionSuspend, Reason: "not associated and disconnected recovery is disabled"}
+		}
+		if !c.lastSwitch.IsZero() && now.Sub(c.lastSwitch) < c.cfg.MinSwitchGap {
+			return Decision{Trigger: TriggerDisconnected, Reason: "waiting for the minimum switch gap"}
 		}
 		return c.switchTo(now, st, "", TriggerDisconnected, "nothing is associated", dryRun)
 	}
@@ -273,6 +285,7 @@ func (c *Controller) Tick(dryRun bool) Decision {
 
 	sample := c.prober.Probe()
 	if sample.Health == Unknown {
+		c.stat(cur).healthySince = time.Time{}
 		return Decision{Sample: sample, Reason: "probe verdict unknown; retrying"}
 	}
 	c.record(cur, sample, now)
@@ -314,9 +327,9 @@ func (c *Controller) verifyPending(now time.Time, st State, dryRun bool) (Decisi
 	cur := st.Current
 
 	// The user took over: stop verifying and leave everything alone.
-	if cur != "" && cur != p.target && cur != p.previous && c.hasManaged && !c.isManaged(cur) {
+	if cur != "" && cur != p.target && cur != p.previous {
 		c.pending = nil
-		c.suspended = true
+		c.suspended = c.hasManaged && !c.isManaged(cur)
 		c.event(now, "suspend", cur, p.target, Unknown, TriggerNone, "manual switch detected; verification cancelled")
 		return Decision{Action: ActionSuspend, Reason: "manual switch to " + cur + " during verification"}, true
 	}
@@ -331,18 +344,23 @@ func (c *Controller) verifyPending(now time.Time, st State, dryRun bool) (Decisi
 	}
 
 	sample := c.prober.Probe()
-	if sample.Health == Unknown {
+	if (sample.Health == Unknown || slices.Contains(sample.Reasons, ReasonNoAddress)) && c.now().Before(p.deadline) {
 		return Decision{Sample: sample, Reason: "verifying " + p.target + "; probe verdict unknown"}, true
 	}
-	if sample.Health != Failed {
+	if sample.Health == Healthy || sample.Health == Degraded {
 		c.pending = nil
 		c.lastSwitch = now
 		c.record(p.target, sample, now)
 		c.event(now, "verified", p.target, "", sample.Health, TriggerNone, "internet verified on "+p.target)
 		return Decision{Sample: sample, Reason: "verified " + p.target}, true
 	}
+	now = c.now()
 	c.penalize(p.target, now)
-	c.event(now, "verify", p.previous, p.target, Failed, TriggerNone, p.target+" is associated but has no internet")
+	message := p.target + " is associated but has no internet"
+	if sample.Health == Unknown || slices.Contains(sample.Reasons, ReasonNoAddress) {
+		message = "internet verification timed out on " + p.target
+	}
+	c.event(now, "verify", p.previous, p.target, Failed, TriggerNone, message)
 	return c.afterVerifyFailure(now, st, p, dryRun), true
 }
 
@@ -359,12 +377,13 @@ func (c *Controller) afterVerifyFailure(now time.Time, st State, p *pendingSwitc
 				Reason:  "failback failed and the revert to " + p.previous + " failed: " + err.Error(),
 			}
 		}
-		c.event(now, "revert", p.target, p.previous, Failed, TriggerFailback, "failback to "+p.target+" failed; reverted to "+p.previous)
+		c.pending = &pendingSwitch{target: p.previous, previous: cur, kind: ActionSwitch, deadline: now.Add(c.cfg.VerifyTimeout), attempts: 1}
+		c.event(now, "revert", p.target, p.previous, Failed, TriggerFailback, "failback to "+p.target+" failed; requested return to "+p.previous)
 		return Decision{
 			Action:  ActionSwitch,
 			Target:  p.previous,
 			Trigger: TriggerFailback,
-			Reason:  "failback failed; reverted to " + p.previous,
+			Reason:  "failback failed; verifying return to " + p.previous,
 		}
 	}
 
@@ -440,24 +459,25 @@ func (c *Controller) maybeFailback(now time.Time, st State, cur string, sample S
 	if !c.cfg.Failback || !c.hasManaged || sample.Health != Healthy {
 		return Decision{}, false
 	}
-	if !c.lastSwitch.IsZero() && now.Sub(c.lastSwitch) < c.cfg.FailbackStable {
+	if since := c.stat(cur).healthySince; since.IsZero() || now.Sub(since) < c.cfg.FailbackStable {
+		return Decision{}, false
+	}
+	if !st.Visible || (!c.lastSwitch.IsZero() && now.Sub(c.lastSwitch) < max(c.cfg.MinSwitchGap, c.cfg.Cooldown)) {
 		return Decision{}, false
 	}
 	pref := c.preferred()
 	if pref == "" || normalize(pref) == normalize(cur) {
 		return Decision{}, false
 	}
-	visible, saved := false, false
-	for _, n := range st.Networks {
-		if normalize(n.SSID) == normalize(pref) {
-			visible, saved = true, n.Saved
+	eligible := false
+	for _, candidate := range c.rank(st, cur, now) {
+		if normalize(candidate.SSID) == normalize(pref) && candidate.Eligible {
+			pref = candidate.SSID
+			eligible = true
 			break
 		}
 	}
-	if !visible || !saved {
-		return Decision{}, false
-	}
-	if s := c.stats[normalize(pref)]; s != nil && now.Before(s.backoffUntil) {
+	if !eligible {
 		return Decision{}, false
 	}
 	d := Decision{

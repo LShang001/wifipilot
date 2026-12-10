@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::policy::{self, NetworkPolicy};
 use crate::probe::{self, Endpoint};
@@ -51,12 +51,16 @@ pub struct File {
     #[serde(default = "d_verify_timeout")]
     pub verify_timeout_sec: i32,
     #[serde(default)]
+    #[serde(deserialize_with = "null_as_empty")]
     pub networks: Vec<NetworkPolicy>,
     #[serde(default = "d_hotspot_patterns")]
+    #[serde(deserialize_with = "null_as_empty")]
     pub hotspot_patterns: Vec<String>,
     #[serde(default)]
+    #[serde(deserialize_with = "null_as_empty")]
     pub metered: Vec<String>,
     #[serde(default = "d_probes")]
+    #[serde(deserialize_with = "null_as_empty")]
     pub probes: Vec<Endpoint>,
     #[serde(default = "d_probe_timeout")]
     pub probe_timeout_sec: i32,
@@ -72,6 +76,8 @@ pub struct File {
     /// 发现新版本时自动下载、验签、覆盖安装并重启。关掉后只在设置页和通知里提示。
     #[serde(default = "d_true")]
     pub auto_update: bool,
+    #[serde(flatten)]
+    extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 /// 某个网络的流量限额。
@@ -84,6 +90,14 @@ pub struct NetworkQuota {
     /// 每天限额，单位 GB。0 表示不限制这个网络。
     #[serde(default)]
     pub daily_gb: f64,
+}
+
+fn null_as_empty<'de, D, T>(input: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(input)?.unwrap_or_default())
 }
 
 fn d_check_interval() -> i32 { 10 }
@@ -157,6 +171,7 @@ impl Default for File {
             traffic_quotas: Vec::new(),
             daily_reset_time: d_daily_reset_time(),
             auto_update: true,
+            extra: Default::default(),
         }
     }
 }
@@ -233,7 +248,10 @@ impl File {
         }
         let mut body = serde_json::to_vec_pretty(self).map_err(|e| format!("序列化配置失败：{e}"))?;
         body.push(b'\n');
-        let tmp = path.with_extension("json.tmp");
+        // Use a different staging name from the CLI and from other app instances.
+        static NEXT_SAVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_SAVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
         fs::write(&tmp, &body).map_err(|e| format!("写临时文件失败：{e}"))?;
         if let Err(e) = fs::rename(&tmp, path) {
             let _ = fs::remove_file(&tmp);
@@ -343,6 +361,18 @@ impl File {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_legacy_cli_null_lists_and_keeps_extra_fields() {
+        let fixture = r#"{"networks":null,"metered":null,"traffic_quotas":[{"ssid":"A","monthly_gb":7}],"auto_update":false,"future_option":true}"#;
+        let file: File = serde_json::from_str(fixture).unwrap();
+        assert!(file.networks.is_empty() && file.metered.is_empty());
+        assert_eq!(file.quota_gb("A"), Some(7.0));
+        assert!(!file.auto_update);
+        let saved = serde_json::to_value(&file).unwrap();
+        assert_eq!(saved["future_option"], true);
+        assert_eq!(saved["networks"], serde_json::json!([]));
+    }
 
     #[test]
     fn default_config_is_valid() {

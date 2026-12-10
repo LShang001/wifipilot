@@ -66,10 +66,13 @@ jobs:
           go-version-file: go.mod
           cache: false   # 零外部依赖没有 go.sum，默认的缓存步骤会报找不到
 
-      - name: tag 必须和 tauri.conf.json 的版本一致
+      - name: tag 和三个项目版本必须一致
         shell: pwsh
         run: |
           $v = (Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path desktop/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          $frontend = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($v -ne $cargo -or $v -ne $frontend) { throw "版本不一致：Tauri=$v Rust=$cargo 前端=$frontend" }
           if ("v$v" -ne "${{ github.ref_name }}") {
             throw "tag 是 ${{ github.ref_name }}，tauri.conf.json 写的是 $v，先对上再打 tag"
           }
@@ -115,8 +118,8 @@ jobs:
           Write-Host "已导入 $($cert.Subject)，到期 $($cert.NotAfter)"
 
       # 先出草稿 Release，产物验过再在页面上点 Publish。
-      # 桌面包带自更新元数据：tauri-action 看到 TAURI_SIGNING_PRIVATE_KEY 就会签 setup.exe，
-      # 再把 latest.json 和 setup.exe.sig 一起传上去，桌面版靠它们检查和校验更新。
+      # updater 文件先签 setup.exe，再由 tauri-action 生成 latest.json，
+      # 两者随安装包一起放到 Release，供桌面端检查更新和验签。
       - name: 桌面版打包
         uses: tauri-apps/tauri-action@v1
         env:

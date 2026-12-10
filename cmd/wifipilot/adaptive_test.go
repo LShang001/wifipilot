@@ -26,9 +26,9 @@ func TestStepInterval(t *testing.T) {
 	if streak != adaptiveHealthyTicks-1 {
 		t.Fatalf("streak = %d; want %d", streak, adaptiveHealthyTicks-1)
 	}
-	if d, s := stepInterval(base, true, streak, healthy); d != base*2 || s != adaptiveHealthyTicks {
+	if d, s := stepInterval(base, true, streak, healthy); d != quietProbeInterval || s != adaptiveHealthyTicks {
 		t.Errorf("after %d healthy evaluations: interval = %v, streak = %d; want %v and %d",
-			adaptiveHealthyTicks, d, s, base*2, adaptiveHealthyTicks)
+			adaptiveHealthyTicks, d, s, quietProbeInterval, adaptiveHealthyTicks)
 	}
 
 	// Anything that is not "healthy and staying" must reset both.

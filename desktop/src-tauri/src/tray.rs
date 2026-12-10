@@ -85,8 +85,9 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             ID_QUIT => {
                 if let Some(shared) = app.try_state::<Arc<Shared>>() {
                     shared.shutdown();
+                } else {
+                    app.exit(0);
                 }
-                app.exit(0);
             }
             _ => {}
         })

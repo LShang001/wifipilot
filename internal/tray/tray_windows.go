@@ -461,8 +461,8 @@ func tooltipFor(s Status) string {
 	return line
 }
 
-func acquireInstance() (func(), bool, error) {
-	name, err := syscall.UTF16PtrFromString("Local\\wifipilot.tray.singleton")
+func acquireInstance(nameString string) (func(), bool, error) {
+	name, err := syscall.UTF16PtrFromString(nameString)
 	if err != nil {
 		return func() {}, false, err
 	}

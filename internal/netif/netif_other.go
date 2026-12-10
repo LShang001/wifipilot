@@ -4,6 +4,8 @@ package netif
 
 import "net"
 
+func WatchChanges() (<-chan struct{}, func()) { return nil, func() {} }
+
 // Adapter is one network interface.
 type Adapter struct {
 	Index        uint32

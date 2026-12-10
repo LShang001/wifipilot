@@ -131,37 +131,42 @@ func (f File) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	b, err := json.MarshalIndent(f, "", "  ")
+	// Both editions use this file. Keep the fields this executable does not own.
+	fields := map[string]json.RawMessage{}
+	if existing, err := os.ReadFile(path); err == nil {
+		if err := json.Unmarshal(existing, &fields); err != nil || fields == nil {
+			return fmt.Errorf("cannot preserve settings in %s: expected a JSON object", path)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	shared, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
-	b = append(b, '\n')
-	tmp := path + ".tmp"
-	if err := writeTempFile(tmp, b); err != nil {
+	if err := json.Unmarshal(shared, &fields); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
+	for _, key := range []string{"networks", "hotspot_patterns", "metered", "probes"} {
+		if string(fields[key]) == "null" {
+			fields[key] = json.RawMessage("[]")
+		}
+	}
+	b, err := json.MarshalIndent(fields, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".wifipilot-config-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(append(b, '\n'))
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
 		return fmt.Errorf("replace %s: %w", path, err)
-	}
-	return nil
-}
-
-// writeTempFile writes b to tmp and closes it. A failed write removes the
-// temporary file again and never touches the target file.
-func writeTempFile(tmp string, b []byte) error {
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(b); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
 	}
 	return nil
 }

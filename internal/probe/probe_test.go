@@ -313,6 +313,40 @@ func TestNegativeFastEndpointsProbesEveryEndpoint(t *testing.T) {
 	}
 }
 
+func TestProbeRequiresAddressWhenSourceIsConfigured(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	p := New(Options{
+		Endpoints: []Endpoint{{URL: server.URL, Status: http.StatusNoContent}},
+		SourceIP:  func() string { return "" },
+	})
+	sample := p.Probe()
+	if sample.Health != policy.Failed || len(sample.Reasons) != 1 || sample.Reasons[0] != policy.ReasonNoAddress || requests.Load() != 0 {
+		t.Fatalf("expected no-address result and no traffic, got %+v and %d requests", sample, requests.Load())
+	}
+}
+
+func TestSlowFastPathChecksRemainingEndpoints(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/fast" {
+			time.Sleep(150 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	p := New(Options{
+		Endpoints:   []Endpoint{{URL: server.URL + "/slow1", Status: 204}, {URL: server.URL + "/slow2", Status: 204}, {URL: server.URL + "/fast", Status: 204}},
+		SlowLatency: 100 * time.Millisecond,
+	})
+	if sample := p.Probe(); sample.Health != policy.Healthy {
+		t.Fatalf("the healthy fallback endpoint should prevent a false slowdown: %+v", sample)
+	}
+}
+
 func TestFastPathVerdictMatchesFullSweep(t *testing.T) {
 	goodURL, _ := newCountingServer(t, http.StatusNoContent, "")
 	badURL, _ := newCountingServer(t, http.StatusInternalServerError, "")

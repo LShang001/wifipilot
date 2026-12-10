@@ -6,6 +6,8 @@
 use std::ffi::CStr;
 use std::os::raw::c_void;
 
+type ChangeCallback = unsafe extern "system" fn(*mut c_void, *const c_void, i32);
+
 #[repr(C)]
 struct SocketAddress {
     lp_sockaddr: *const SockaddrIn,
@@ -79,6 +81,48 @@ extern "system" {
         buffer: *mut u8,
         size: *mut u32,
     ) -> u32;
+    fn NotifyIpInterfaceChange(family: u16, callback: ChangeCallback, context: *mut c_void, initial: u8, handle: *mut usize) -> u32;
+    fn NotifyUnicastIpAddressChange(family: u16, callback: ChangeCallback, context: *mut c_void, initial: u8, handle: *mut usize) -> u32;
+    fn CancelMibChangeNotify2(handle: usize) -> u32;
+}
+
+pub(crate) struct ChangeWatch {
+    context: *mut Box<dyn Fn() + Send + Sync>,
+    handles: Vec<usize>,
+}
+
+unsafe extern "system" fn on_network_change(context: *mut c_void, _row: *const c_void, _kind: i32) {
+    let wake = unsafe { &*context.cast::<Box<dyn Fn() + Send + Sync>>() };
+    wake();
+}
+
+impl ChangeWatch {
+    pub(crate) fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let context = Box::into_raw(Box::new(Box::new(wake) as Box<dyn Fn() + Send + Sync>));
+        let mut handles = Vec::new();
+        for register in [NotifyIpInterfaceChange, NotifyUnicastIpAddressChange] {
+            let mut handle = 0;
+            let result = unsafe { register(AF_INET, on_network_change, context.cast(), 0, &mut handle) };
+            if result == 0 {
+                handles.push(handle);
+            }
+        }
+        Self { context, handles }
+    }
+}
+
+impl Drop for ChangeWatch {
+    fn drop(&mut self) {
+        // Cancel waits for outstanding callbacks. If cancellation ever fails,
+        // leave the callback context alive for the rest of the process.
+        let mut cancelled = true;
+        for handle in &self.handles {
+            cancelled &= unsafe { CancelMibChangeNotify2(*handle) } == 0;
+        }
+        if cancelled {
+            drop(unsafe { Box::from_raw(self.context) });
+        }
+    }
 }
 
 /// 一个网卡。

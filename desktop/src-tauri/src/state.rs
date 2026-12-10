@@ -7,8 +7,9 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -28,10 +29,9 @@ pub const STREAM_EVENT: &str = "wifipilot://stream";
 /// 内存里保留多少条策略事件与采样点。
 const MAX_EVENTS: usize = 500;
 const MAX_SAMPLES: usize = 360;
-/// 连续多少次健康评估后把间隔翻倍。
-const ADAPTIVE_HEALTHY_TICKS: u32 = 30;
-/// 每多少次采样把流量统计落一次盘。
-const USAGE_FLUSH_EVERY: u32 = 30;
+const ADAPTIVE_HEALTHY_TICKS: u32 = 3;
+const QUIET_PROBE_INTERVAL_MS: u64 = 30_000;
+const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 // ------------------------------------------------------------ 平台适配 ---
 
@@ -55,7 +55,8 @@ impl Platform {
         cfg.validate()?;
         let wifi = Windows::new(&cfg.interface);
         let prober = Prober::new(cfg.probe_options())?;
-        let usage = Usage::load(&usage_path);
+        let mut usage = Usage::load(&usage_path);
+        usage.set_reset_minutes(cfg.daily_reset_minutes());
         Ok(Platform {
             inner: Arc::new(PlatformInner {
                 wifi,
@@ -87,12 +88,7 @@ impl Platform {
 
     /// 当前无线网卡的接口 GUID，流量计数按它精确匹配。
     pub fn wireless_guid(&self) -> Option<String> {
-        let want = self.inner.cfg.lock().unwrap().interface.to_lowercase();
-        let adapters = self.inner.wifi.adapters().ok()?;
-        adapters
-            .into_iter()
-            .find(|ad| want.is_empty() || ad.description.to_lowercase().contains(&want))
-            .map(|ad| ad.guid)
+        self.inner.wifi.selected_guid().ok()
     }
 
     /// 某个网络的用量是否已经超出给它设的限额。月限额或日限额任一超了都算。
@@ -116,9 +112,11 @@ impl Platform {
     }
 
     /// 换配置：策略参数与探测器立即生效，无线网卡匹配需要重启。
-    pub fn set_config(&self, cfg: config::File) -> Result<(), String> {
+    fn save_config(&self, cfg: config::File, path: &std::path::Path) -> Result<(), String> {
         cfg.validate()?;
         let prober = Prober::new(cfg.probe_options())?;
+        cfg.save(path)?;
+        self.usage().lock().unwrap().set_reset_minutes(cfg.daily_reset_minutes());
         *self.inner.prober.lock().unwrap() = Arc::new(prober);
         *self.inner.cfg.lock().unwrap() = cfg;
         Ok(())
@@ -139,24 +137,10 @@ impl Platform {
     }
 
     fn compute_source_ip(&self) -> String {
-        let want = self.inner.cfg.lock().unwrap().interface.to_lowercase();
-        let Ok(adapters) = self.inner.wifi.adapters() else {
-            return String::new();
-        };
-        for ad in adapters {
-            if !want.is_empty() && !ad.description.to_lowercase().contains(&want) {
-                continue;
-            }
-            let Some(na) = netif::find_by_guid(&ad.guid) else {
-                continue;
-            };
-            for ip in na.ipv4 {
-                if !ip.starts_with("169.254.") {
-                    return ip;
-                }
-            }
-        }
-        String::new()
+        self.wireless_guid().and_then(|guid| netif::find_by_guid(&guid))
+            .filter(|adapter| adapter.up)
+            .and_then(|adapter| adapter.ipv4.into_iter().find(|ip| !ip.starts_with("169.254.")))
+            .unwrap_or_default()
     }
 
     pub fn prober(&self) -> Arc<Prober> {
@@ -219,6 +203,13 @@ impl policy::Prober for Platform {
 
 impl policy::Switcher for Platform {
     fn switch(&self, ssid: &str) -> Result<(), String> {
+        if let (Ok(current), Some(guid)) = (self.inner.wifi.current(), self.wireless_guid()) {
+            if let Ok(counters) = traffic::read_by_guid(&guid) {
+                self.usage().lock().unwrap().update_for_adapter(
+                    chrono::Utc::now().timestamp_millis(), &current.ssid, &guid, counters,
+                );
+            }
+        }
         self.inner.wifi.connect(ssid)
     }
 }
@@ -253,6 +244,8 @@ pub struct DaemonState {
 
 pub enum Ctl {
     Tick,
+    NetworkChanged,
+    Reschedule,
     Stop,
 }
 
@@ -267,8 +260,7 @@ pub struct Shared {
     pub samples: Mutex<VecDeque<SamplePoint>>,
     pub ctl_tx: mpsc::Sender<Ctl>,
     pub started_ms: i64,
-    /// 已经采样了多少次流量，用来决定何时落盘。
-    pub usage_ticks: Mutex<u32>,
+    last_usage_flush: Mutex<Instant>,
 }
 
 pub(crate) fn emit(app: &AppHandle, event: &str, data: serde_json::Value) {
@@ -282,7 +274,7 @@ fn notify_for(app: &AppHandle, e: &Event) {
         "verified" => "网络已恢复",
         "verify" => "切换后仍然没网",
         "failback" => "回切到首选网络",
-        "revert" => "回切失败，已退回",
+        "revert" => "回切失败，正在退回",
         "error" => "WiFiPilot 出错",
         _ => return,
     };
@@ -342,7 +334,7 @@ impl Shared {
             samples: Mutex::new(VecDeque::new()),
             ctl_tx,
             started_ms: chrono::Utc::now().timestamp_millis(),
-            usage_ticks: Mutex::new(0),
+            last_usage_flush: Mutex::new(Instant::now()),
         });
 
         // 事件汇总线程：写日志、存内存历史、广播给前端。
@@ -367,39 +359,54 @@ impl Shared {
                 .map_err(|e| format!("启动事件线程失败：{e}"))?;
         }
 
-        spawn_daemon(shared.clone(), ctl_rx);
+        spawn_daemon(shared.clone(), ctl_rx)?;
         Ok(shared)
+    }
+
+    pub fn save_config(&self, cfg: config::File) -> Result<(), String> {
+        let mut ctl = self.ctl.lock().unwrap();
+        let policy = cfg.policy();
+        self.platform.save_config(cfg, &self.cfg_path)?;
+        let mut daemon = self.daemon.lock().unwrap();
+        daemon.base_interval_ms = policy.check_interval.as_millis() as u64;
+        daemon.interval_ms = daemon.base_interval_ms;
+        daemon.healthy_streak = 0;
+        ctl.set_config(policy);
+        let _ = self.ctl_tx.send(Ctl::Reschedule);
+        Ok(())
     }
 
     pub fn request_tick(&self) {
         let _ = self.ctl_tx.send(Ctl::Tick);
     }
 
-    /// 停止守护线程并关闭日志。退出前调用。
     pub fn shutdown(&self) {
-        let _ = self.ctl_tx.send(Ctl::Stop);
-        self.log.close();
+        if self.ctl_tx.send(Ctl::Stop).is_err() {
+            self.flush_usage();
+            self.app.exit(0);
+        }
     }
 
-    /// 立刻评估一次。apply 为假时只报告不切换。
-    pub fn evaluate(&self, apply: bool) -> Decision {
-        let dec = {
-            let mut ctl = self.ctl.lock().unwrap();
-            ctl.tick(!apply)
-        };
-        self.record_decision(&dec);
-        dec
+    /// 手动评估只预览策略，避免改变下一次自动判定的统计和待验证状态。
+    pub fn preview(&self) -> Decision {
+        self.ctl.lock().unwrap().preview()
+    }
+
+    pub fn manual_switch(&self, ssid: &str) -> Result<(), String> {
+        let mut ctl = self.ctl.lock().unwrap();
+        policy::Switcher::switch(&self.platform, ssid)?;
+        ctl.cancel_pending();
+        Ok(())
     }
 
     /// 记一次采样并广播 tick 结果。
-    fn record_decision(&self, dec: &Decision) {
+    fn record_decision(&self, dec: &Decision, ssid: &str) {
         let now = chrono::Utc::now().timestamp_millis();
         if let Some(sample) = &dec.sample {
-            let ssid = self.ctl.lock().unwrap().status().current;
             let mut guard = self.samples.lock().unwrap();
             guard.push_back(SamplePoint {
                 t: now,
-                ssid,
+                ssid: ssid.to_string(),
                 health: sample.health,
                 latency_ms: sample.latency_ms,
             });
@@ -415,9 +422,10 @@ impl Shared {
         let health = dec.sample.as_ref().map(|s| s.health).unwrap_or(Health::Unknown);
         crate::tray::set_health(&self.app, health);
 
-        // 每次评估顺带采一次流量，归属到当前关联的网络。
-        let ssid = self.ctl.lock().unwrap().status().current;
-        self.sample_traffic(&ssid, now);
+        // 探测样本对应评估时的网络，字节计数则读取采样时实际的连接。
+        if let Ok(conn) = self.platform.wifi().current() {
+            self.sample_traffic(&conn.ssid, now);
+        }
 
         emit(&self.app, "tick", self.tick_payload(dec));
     }
@@ -435,7 +443,7 @@ impl Shared {
         let reset_minutes = self.platform.config().daily_reset_minutes();
         let mut usage = self.platform.usage().lock().unwrap();
         usage.set_reset_minutes(reset_minutes);
-        usage.update(now_ms, ssid, counters);
+        usage.update_for_adapter(now_ms, ssid, &guid, counters);
 
         // 限额提醒：过 80% 提醒一次，过 100% 再提醒一次。
         // 月限额每个网络每月各一次，日限额每个网络每天各一次。
@@ -467,9 +475,8 @@ impl Shared {
         }
 
         // 每隔一阵落一次盘，避免每次评估都写文件。
-        let mut ticks = self.usage_ticks.lock().unwrap();
-        *ticks += 1;
-        if *ticks % USAGE_FLUSH_EVERY == 0 {
+        let mut last_flush = self.last_usage_flush.lock().unwrap();
+        if last_flush.elapsed() >= USAGE_FLUSH_INTERVAL {
             usage.prune();
             if let Err(e) = usage.save(self.platform.usage_path()) {
                 self.log.write(serde_json::json!({
@@ -477,18 +484,18 @@ impl Shared {
                     "message": format!("流量统计落盘失败：{e}"),
                 }));
             }
+            *last_flush = Instant::now();
         }
     }
 
-    /// 把流量统计立刻落盘并记下关机。安装更新前调用：进程马上要被替换掉，
-    /// 不落盘的话最近半分钟的流量就丢了。
+    /// 退出或安装更新前把流量统计落盘。
     pub fn flush_usage(&self) {
         let mut usage = self.platform.usage().lock().unwrap();
         usage.prune();
         if let Err(e) = usage.save(self.platform.usage_path()) {
             self.log.write(serde_json::json!({
                 "kind": "traffic_error",
-                "message": format!("更新前落盘流量统计失败：{e}"),
+                "message": format!("退出前落盘流量统计失败：{e}"),
             }));
         }
     }
@@ -585,19 +592,10 @@ impl Shared {
         })
     }
 
-    /// 守护线程的间隔调整：连续健康且没有任何动作时把间隔翻倍，
-    /// 其它情况立刻回到配置间隔，保证故障在两次评估内被发现。
     fn step_interval(&self, dec: &Decision) {
-        let mut d = self.daemon.lock().unwrap();
-        if dec.action != Action::None || dec.sample.as_ref().map(|s| s.health) != Some(Health::Healthy) {
-            d.healthy_streak = 0;
-            d.interval_ms = d.base_interval_ms;
-            return;
-        }
-        d.healthy_streak += 1;
-        if d.healthy_streak >= ADAPTIVE_HEALTHY_TICKS {
-            d.interval_ms = d.base_interval_ms * 2;
-        }
+        let adaptive = self.platform.config().adaptive_interval;
+        let mut daemon = self.daemon.lock().unwrap();
+        step_interval(&mut daemon, adaptive, dec);
     }
 
     pub fn snapshot(&self) -> serde_json::Value {
@@ -690,42 +688,108 @@ fn quota_body(ssid: &str, period: &str, used_gb: f64, others_gb: f64, limit_gb: 
 
 /// 守护线程故意不用 tokio 运行时：探测器内部会 `block_on` 自己的运行时，
 /// 在另一个运行时的线程里调用会 panic。这里用阻塞的 recv_timeout 等间隔。
-fn spawn_daemon(shared: Arc<Shared>, rx: mpsc::Receiver<Ctl>) {
-    let _ = std::thread::Builder::new()
+fn spawn_daemon(shared: Arc<Shared>, rx: mpsc::Receiver<Ctl>) -> Result<(), String> {
+    std::thread::Builder::new()
         .name("wifipilot-daemon".into())
         .spawn(move || {
-            let mut wait = Duration::from_millis(shared.daemon.lock().unwrap().interval_ms.max(1000));
+            let pending_change = Arc::new(AtomicBool::new(false));
+            let changed = pending_change.clone();
+            let tx = shared.ctl_tx.clone();
+            let _watch = netif::ChangeWatch::new(move || {
+                if !changed.swap(true, Ordering::AcqRel) {
+                    let _ = tx.send(Ctl::NetworkChanged);
+                }
+            });
+            let mut last_tick = Instant::now();
+            let mut next_tick = last_tick;
             loop {
-                match rx.recv_timeout(wait) {
-                    Ok(Ctl::Tick) => run_tick(&shared),
-                    Ok(Ctl::Stop) => break,
-                    Err(RecvTimeoutError::Timeout) => {
-                        run_tick(&shared);
-                        wait = Duration::from_millis(
-                            shared.daemon.lock().unwrap().interval_ms.max(1000),
-                        );
+                match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+                    Ok(Ctl::Stop) => {
+                        if let Ok(conn) = shared.platform.wifi().current() {
+                            shared.sample_traffic(&conn.ssid, chrono::Utc::now().timestamp_millis());
+                        }
+                        shared.flush_usage();
+                        shared.log.close();
+                        shared.app.exit(0);
+                        break;
                     }
+                    Ok(Ctl::NetworkChanged) => {
+                        pending_change.store(false, Ordering::Release);
+                        let d = shared.daemon.lock().unwrap();
+                        if d.running && d.interval_ms > d.base_interval_ms {
+                            next_tick = next_tick.min(last_tick + Duration::from_millis(d.base_interval_ms));
+                        }
+                        continue;
+                    }
+                    Ok(Ctl::Reschedule) => {
+                        let d = shared.daemon.lock().unwrap();
+                        next_tick = last_tick + Duration::from_millis(d.interval_ms);
+                        continue;
+                    }
+                    Ok(Ctl::Tick) | Err(RecvTimeoutError::Timeout) => { run_tick(&shared); }
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+                last_tick = Instant::now();
+                let wait_ms = shared.daemon.lock().unwrap().interval_ms;
+                next_tick = last_tick + Duration::from_millis(wait_ms);
             }
-        });
+        })
+        .map(|_| ())
+        .map_err(|e| format!("启动守护线程失败：{e}"))
 }
 
-fn run_tick(shared: &Shared) {
-    let (running, dry_run) = {
-        let d = shared.daemon.lock().unwrap();
-        (d.running, d.dry_run)
+pub(crate) fn run_tick(shared: &Shared) -> Option<Decision> {
+    let (dec, ssid) = {
+        let mut ctl = shared.ctl.lock().unwrap();
+        let (running, dry_run) = {
+            let d = shared.daemon.lock().unwrap();
+            (d.running, d.dry_run)
+        };
+        if !running {
+            return None;
+        }
+        let dec = ctl.tick(dry_run);
+        shared.step_interval(&dec);
+        (dec, ctl.current().to_string())
     };
-    if !running {
+    shared.record_decision(&dec, &ssid);
+    Some(dec)
+}
+
+fn step_interval(daemon: &mut DaemonState, adaptive: bool, dec: &Decision) {
+    if !adaptive || dec.action != Action::None || dec.sample.as_ref().map(|s| s.health) != Some(Health::Healthy) {
+        daemon.healthy_streak = 0;
+        daemon.interval_ms = daemon.base_interval_ms;
         return;
     }
-    let dec = shared.evaluate(!dry_run);
-    shared.step_interval(&dec);
+    daemon.healthy_streak = (daemon.healthy_streak + 1).min(ADAPTIVE_HEALTHY_TICKS);
+    if daemon.healthy_streak == ADAPTIVE_HEALTHY_TICKS {
+        daemon.interval_ms = daemon.base_interval_ms.max(QUIET_PROBE_INTERVAL_MS);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_policy_uses_quiet_interval_and_failures_restore_base() {
+        let mut daemon = DaemonState {
+            running: true, dry_run: false, base_interval_ms: 10_000, interval_ms: 10_000,
+            healthy_streak: 0, last_decision: None, last_tick_ms: None,
+        };
+        let healthy = Decision { sample: Some(Sample { health: Health::Healthy, latency_ms: 30, reasons: vec![] }), ..Default::default() };
+        for _ in 0..ADAPTIVE_HEALTHY_TICKS {
+            step_interval(&mut daemon, false, &healthy);
+        }
+        assert_eq!(daemon.interval_ms, 10_000);
+        for _ in 0..ADAPTIVE_HEALTHY_TICKS {
+            step_interval(&mut daemon, true, &healthy);
+        }
+        assert_eq!(daemon.interval_ms, QUIET_PROBE_INTERVAL_MS);
+        step_interval(&mut daemon, true, &Decision::default());
+        assert_eq!((daemon.interval_ms, daemon.healthy_streak), (10_000, 0));
+    }
 
     #[test]
     fn matches_any_is_case_insensitive_substring() {

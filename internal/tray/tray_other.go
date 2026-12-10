@@ -13,7 +13,7 @@ func IconPNG(string, int) ([]byte, error) {
 	return nil, errors.New("the tray icon is only available on Windows")
 }
 
-func acquireInstance() (func(), bool, error) { return func() {}, false, nil }
+func acquireInstance(string) (func(), bool, error) { return func() {}, false, nil }
 
 // DPIAware is unsupported outside Windows.
 func DPIAware() (bool, error) { return false, errors.New("the tray icon is only available on Windows") }

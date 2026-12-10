@@ -19,6 +19,8 @@ pub struct LastSample {
     pub in_bytes: u64,
     pub out_bytes: u64,
     pub at_ms: i64,
+    #[serde(default)]
+    pub adapter_guid: String,
 }
 
 /// 用户从路由器或随身 WiFi 后台抄来的本月已用总量。
@@ -141,10 +143,16 @@ impl Usage {
     }
 
     /// 记一次采样，返回这次算出来的增量字节数。
-    pub fn update(&mut self, now_ms: i64, ssid: &str, c: Counters) -> u64 {
+    #[cfg(test)]
+    fn update(&mut self, now_ms: i64, ssid: &str, c: Counters) -> u64 {
+        self.update_for_adapter(now_ms, ssid, "test-guid", c)
+    }
+
+    pub fn update_for_adapter(&mut self, now_ms: i64, ssid: &str, guid: &str, c: Counters) -> u64 {
         let delta = match &self.last {
             // 第一次采样只记基线，不把开机以来的流量算进某个网络。
             None => 0,
+            Some(last) if last.adapter_guid != guid => 0,
             Some(last) => {
                 if c.in_bytes >= last.in_bytes && c.out_bytes >= last.out_bytes {
                     (c.in_bytes - last.in_bytes) + (c.out_bytes - last.out_bytes)
@@ -160,6 +168,7 @@ impl Usage {
             in_bytes: c.in_bytes,
             out_bytes: c.out_bytes,
             at_ms: now_ms,
+            adapter_guid: guid.to_string(),
         });
 
         if delta > 0 && !ssid.is_empty() {
@@ -441,6 +450,17 @@ mod tests {
         assert_eq!(delta, 400);
         assert_eq!(u.total_by_ssid["Home"], 400);
         assert_eq!(u.today_usage(base_ms()), 400);
+    }
+
+    #[test]
+    fn changing_adapters_rebaselines_counters() {
+        let mut usage = Usage::default();
+        let now = chrono::Utc::now().timestamp_millis();
+        let a = Counters { in_bytes: 100, out_bytes: 10 };
+        let b = Counters { in_bytes: 50_000, out_bytes: 400 };
+        assert_eq!(usage.update_for_adapter(now, "A", "adapter-a", a), 0);
+        assert_eq!(usage.update_for_adapter(now + 1, "A", "adapter-b", b), 0);
+        assert_eq!(usage.month_usage("A", now), 0);
     }
 
     #[test]

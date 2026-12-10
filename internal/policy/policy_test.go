@@ -465,9 +465,12 @@ func TestFailbackVerifiesPreferredNetwork(t *testing.T) {
 	cfg.Failback = true
 	cfg.FailbackStable = time.Second
 	cfg.Networks = managed("A", "B")
-	h := newHarness(cfg, State{RadioOn: true, Current: "B", Networks: []Network{
+	h := newHarness(cfg, State{RadioOn: true, Visible: true, Current: "B", Networks: []Network{
 		net("A", 90, Band5, true), net("B", 80, Band5, true),
 	}})
+	if d := h.tick(); d.Action != ActionNone {
+		t.Fatalf("first healthy sample must start the stability window: %+v", d)
+	}
 	d := h.tick()
 	if d.Action != ActionFailback || d.Target != "A" {
 		t.Fatalf("want failback to A, got %v %q (%s)", d.Action, d.Target, d.Reason)
@@ -487,11 +490,15 @@ func TestFailbackRevertsWhenPreferredHasNoInternet(t *testing.T) {
 	cfg.Failback = true
 	cfg.FailbackStable = time.Second
 	cfg.Networks = managed("A", "B")
-	h := newHarness(cfg, State{RadioOn: true, Current: "B", Networks: []Network{
+	h := newHarness(cfg, State{RadioOn: true, Visible: true, Current: "B", Networks: []Network{
 		net("A", 90, Band5, true), net("B", 80, Band5, true),
 	}})
-	h.tick() // failback to A
+	h.ticks(2) // failback to A once B has been healthy long enough
 	h.probe.current = failed()
+	h.c.Tick(true)
+	if len(h.wifi.switches) != 1 || h.c.Status().Pending != "A" {
+		t.Fatalf("dry-run modified the pending failback: %v", h.wifi.switches)
+	}
 	d := h.tick() // A has no internet -> revert
 	if d.Action != ActionSwitch || d.Target != "B" {
 		t.Fatalf("want revert to B, got %v %q (%s)", d.Action, d.Target, d.Reason)
@@ -501,6 +508,35 @@ func TestFailbackRevertsWhenPreferredHasNoInternet(t *testing.T) {
 	}
 	if s := h.c.stats["a"]; s.backoffUntil.IsZero() {
 		t.Fatalf("A must be backing off after a failed failback")
+	}
+	if h.c.Status().Pending != "B" {
+		t.Fatal("rollback must await verification")
+	}
+	h.probe.current = healthy()
+	if d := h.tick(); h.c.Status().Current != "B" || h.c.Status().Pending != "" || d.Sample.Health != Healthy {
+		t.Fatalf("rollback must verify B: %+v", d)
+	}
+}
+
+func TestVerificationWaitsForAddressAndExpires(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.HardFailThreshold = 1
+	h := newHarness(cfg, State{RadioOn: true, Visible: true, Current: "A", Networks: []Network{
+		net("A", 70, Band5, true), net("B", 90, Band5, true),
+	}})
+	h.probe.current = failed()
+	if d := h.tick(); d.Target != "B" {
+		t.Fatalf("setup should switch to B: %+v", d)
+	}
+	h.probe.current = Sample{Health: Failed, Reasons: []Reason{ReasonNoAddress}}
+	if d := h.tick(); len(h.wifi.switches) != 1 || h.c.Status().Pending != "B" {
+		t.Fatalf("must allow DHCP to complete: %+v", d)
+	}
+	h.probe.current = unknown()
+	h.clock.advance(cfg.VerifyTimeout)
+	h.tick()
+	if h.c.Status().Pending == "B" || !h.c.stats["b"].backoffUntil.After(h.clock.now()) {
+		t.Fatal("verification must expire and back off after the deadline")
 	}
 }
 

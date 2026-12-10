@@ -68,6 +68,7 @@ impl Status {
 /// 更新线程的句柄：状态加上一根能把它从等待里叫醒的管子。
 pub struct Updater {
     status: Mutex<Status>,
+    in_progress: Mutex<()>,
     trigger: Sender<()>,
     shared: Arc<Shared>,
 }
@@ -78,6 +79,7 @@ pub fn start(app: AppHandle, shared: Arc<Shared>) -> Arc<Updater> {
     let (tx, rx) = channel::<()>();
     let upd = Arc::new(Updater {
         status: Mutex::new(Status::new(current)),
+        in_progress: Mutex::new(()),
         trigger: tx,
         shared,
     });
@@ -134,6 +136,9 @@ impl Updater {
 
     /// 查一次，返回下次该等多久。`respect_auto` 为真时按配置决定装不装。
     fn check_and_maybe_install(self: &Arc<Self>, app: &AppHandle, respect_auto: bool) -> Duration {
+        let Ok(_operation) = self.in_progress.try_lock() else {
+            return CHECK_EVERY;
+        };
         self.edit(|s| {
             s.phase = Phase::Checking;
             s.error = None;

@@ -15,7 +15,38 @@ pub mod wifi;
 
 use tauri::Manager;
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attributes: usize, owner: i32, name: *const u16) -> usize;
+    fn CloseHandle(handle: usize) -> i32;
+    fn GetLastError() -> u32;
+}
+
+struct DaemonGuard(usize);
+
+impl DaemonGuard {
+    fn acquire() -> std::io::Result<Option<Self>> {
+        let name: Vec<u16> = "Local\\wifipilot.daemon.singleton".encode_utf16().chain([0]).collect();
+        let handle = unsafe { CreateMutexW(0, 0, name.as_ptr()) };
+        let error = unsafe { GetLastError() };
+        if handle == 0 {
+            return Err(std::io::Error::from_raw_os_error(error as i32));
+        }
+        let guard = Self(handle);
+        Ok((error != 183).then_some(guard)) // ERROR_ALREADY_EXISTS
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0); }
+    }
+}
+
 pub fn run() {
+    let Some(_guard) = DaemonGuard::acquire().expect("检查 WiFiPilot 值守实例失败") else {
+        return;
+    };
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(

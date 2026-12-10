@@ -97,26 +97,25 @@ impl Prober {
         &self.opts.endpoints
     }
 
-    fn client_for(&self, source_ip: &str) -> reqwest::Client {
+    fn client_for(&self, source_ip: &str) -> Result<reqwest::Client, Reason> {
         let mut guard = self.cache.lock().unwrap();
         if let Some((ip, client)) = guard.as_ref() {
             if ip == source_ip {
-                return client.clone();
+                return Ok(client.clone());
             }
         }
-        let mut builder = reqwest::Client::builder()
+        let ip = source_ip.parse::<IpAddr>().map_err(|_| Reason::NoAddress)?;
+        let client = reqwest::Client::builder()
             // 不走代理：代理会让断网的链路看起来在线。
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.opts.timeout)
             .pool_max_idle_per_host(0)
-            .user_agent("wifipilot-probe/1");
-        if let Ok(ip) = source_ip.parse::<IpAddr>() {
-            builder = builder.local_address(ip);
-        }
-        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+            .user_agent("wifipilot-probe/1")
+            .local_address(ip)
+            .build().map_err(|_| Reason::TransportFailure)?;
         *guard = Some((source_ip.to_string(), client.clone()));
-        client
+        Ok(client)
     }
 
     /// 同步入口。只在非异步运行时线程里调用（守护线程或 spawn_blocking）。
@@ -130,13 +129,16 @@ impl Prober {
     }
 
     pub async fn probe_async(&self, source_ip: &str) -> Sample {
+        if source_ip.parse::<IpAddr>().is_err() {
+            return Sample { health: Health::Failed, latency_ms: 0, reasons: vec![Reason::NoAddress] };
+        }
         let eps = &self.opts.endpoints;
         let fast = self.opts.fast_endpoints;
         if fast == usize::MAX || fast >= eps.len() {
             return self.aggregate(self.probe_all(source_ip, eps).await);
         }
         let head = self.probe_all(source_ip, &eps[..fast]).await;
-        if head.iter().any(|r| r.ok) {
+        if head.iter().any(|r| r.ok && r.latency <= self.opts.slow_latency) {
             return self.aggregate(head);
         }
         let tail = self.probe_all(source_ip, &eps[fast..]).await;
@@ -163,7 +165,12 @@ impl Prober {
     }
 
     async fn probe_all(&self, source_ip: &str, eps: &[Endpoint]) -> Vec<Result0> {
-        let client = self.client_for(source_ip);
+        let client = match self.client_for(source_ip) {
+            Ok(client) => client,
+            Err(reason) => return eps.iter().map(|_| Result0 {
+                ok: false, latency: Duration::ZERO, reason, portal: false, status: 0,
+            }).collect(),
+        };
         let mut handles = Vec::with_capacity(eps.len());
         for ep in eps {
             let client = client.clone();
@@ -296,6 +303,15 @@ mod tests {
         let s = p.aggregate(vec![ok(300), ok(80), bad(Reason::Timeout)]);
         assert_eq!(s.health, Health::Healthy);
         assert_eq!(s.latency_ms, 80);
+    }
+
+    #[test]
+    fn empty_source_address_cannot_verify_internet() {
+        let prober = prober();
+        let sample = prober.probe_sync("");
+        assert_eq!(sample.health, Health::Failed);
+        assert_eq!(sample.reasons, vec![Reason::NoAddress]);
+        assert!(prober.probe_endpoints_sync("").iter().all(|r| !r.ok && r.reason == Reason::NoAddress));
     }
 
     #[test]

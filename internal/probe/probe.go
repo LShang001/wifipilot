@@ -96,6 +96,7 @@ func (p *Prober) transport() *http.Transport {
 					d.LocalAddr = &net.TCPAddr{IP: ip}
 					return d.DialContext(ctx, network, addr)
 				}
+				return nil, errNoSourceAddress
 			}
 			return base.DialContext(ctx, network, addr)
 		},
@@ -105,6 +106,8 @@ func (p *Prober) transport() *http.Transport {
 	}
 }
 
+var errNoSourceAddress = errors.New("no usable wireless source address")
+
 type result struct {
 	ok      bool
 	latency time.Duration
@@ -113,11 +116,12 @@ type result struct {
 }
 
 // Probe queries the endpoints in two phases. The first FastEndpoints are
-// probed in parallel; when one of them answers as expected the internet is
-// reachable and the remaining endpoints are skipped, which keeps a healthy
-// link cheap. Only when every endpoint of the first phase fails are the
-// remaining ones probed, so the verdict always matches a full sweep.
+// probed in parallel. If one meets the health threshold, skip the remaining
+// endpoints. A slow or failed first phase still needs the remaining endpoints.
 func (p *Prober) Probe() policy.Sample {
+	if p.opts.SourceIP != nil && net.ParseIP(p.opts.SourceIP()) == nil {
+		return policy.Sample{Health: policy.Failed, Reasons: []policy.Reason{policy.ReasonNoAddress}}
+	}
 	eps := p.opts.Endpoints
 	fast := p.opts.FastEndpoints
 	if fast < 0 || fast >= len(eps) {
@@ -125,7 +129,7 @@ func (p *Prober) Probe() policy.Sample {
 	}
 	head := p.probeAll(eps[:fast])
 	for _, r := range head {
-		if r.ok {
+		if r.ok && r.latency <= p.opts.SlowLatency {
 			return p.aggregate(head)
 		}
 	}
@@ -219,6 +223,9 @@ func (p *Prober) probeOne(ep Endpoint) result {
 }
 
 func classify(err error) policy.Reason {
+	if errors.Is(err, errNoSourceAddress) {
+		return policy.ReasonNoAddress
+	}
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
 		return policy.ReasonDNS

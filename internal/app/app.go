@@ -25,6 +25,7 @@ type App struct {
 
 	extra func(policy.Event)
 
+	interfaceMatch string
 	sourceIPMu     sync.Mutex
 	sourceIPWarned bool
 }
@@ -39,7 +40,7 @@ func New(cfg config.File, logPath string, console io.Writer) (*App, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &App{Cfg: cfg, API: wifi.NewPlatform(cfg.Interface), Log: log}
+	a := &App{Cfg: cfg, API: wifi.NewPlatform(cfg.Interface), Log: log, interfaceMatch: strings.ToLower(cfg.Interface)}
 	a.Prober = probe.New(probe.Options{
 		Endpoints:   cfg.Probes,
 		Timeout:     time.Duration(cfg.ProbeTimeoutSec) * time.Second,
@@ -143,7 +144,7 @@ func (a *App) noteSourceIP(ip string) {
 	a.sourceIPWarned = true
 	a.Log.Write(map[string]any{
 		"kind":    "probe_warning",
-		"message": "no wireless IPv4 address to bind probes to; a VPN or TUN adapter may answer for the Wi-Fi link",
+		"message": "no usable IPv4 address on the selected Wi-Fi adapter",
 	})
 }
 
@@ -152,20 +153,21 @@ func (a *App) wifiAddress() string {
 	if err != nil {
 		return ""
 	}
-	want := strings.ToLower(a.Cfg.Interface)
+	want := a.interfaceMatch
 	for _, ad := range adapters {
 		if want != "" && !strings.Contains(strings.ToLower(ad.Description), want) {
 			continue
 		}
 		na, ok := netif.FindByGUID(ad.GUID)
-		if !ok {
-			continue
+		if !ok || !na.Up {
+			return ""
 		}
 		for _, ip := range na.IPv4 {
 			if !strings.HasPrefix(ip, "169.254.") {
 				return ip
 			}
 		}
+		break
 	}
 	return ""
 }

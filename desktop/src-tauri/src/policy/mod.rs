@@ -373,7 +373,7 @@ pub trait Radio: Send {
 
 // ---------------------------------------------------------------- 控制器 ---
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 struct NetStat {
     fail_streak: i32,
     ok_streak: i32,
@@ -559,6 +559,22 @@ impl Controller {
             }
         };
 
+        if dry_run {
+            if let Some(pending) = &self.pending {
+                return Decision {
+                    reason: format!("演练：{} 的自动验证仍待处理", pending.target),
+                    ..Default::default()
+                };
+            }
+        }
+        let cur = st.current.clone();
+        if self.current != cur || !st.radio_on {
+            if let Some(previous) = self.stats.get_mut(&normalize(&self.current)) {
+                previous.healthy_since = None;
+            }
+        }
+        self.current = cur.clone();
+
         if !st.radio_on {
             let mut d = Decision {
                 action: Action::RadioOn,
@@ -588,9 +604,6 @@ impl Controller {
             }
         }
 
-        let cur = st.current.clone();
-        self.current = cur.clone();
-
         if cur.is_empty() {
             self.suspended = false;
             if !self.cfg.recover_disconnected {
@@ -599,6 +612,9 @@ impl Controller {
                     reason: "当前没有关联任何网络，且已关闭断线恢复".to_string(),
                     ..Default::default()
                 };
+            }
+            if self.last_switch.is_some_and(|last| now - last < ms(self.cfg.min_switch_gap)) {
+                return Decision { trigger: Trigger::Disconnected, reason: "等待最小切换间隔".into(), ..Default::default() };
             }
             let why = "当前没有关联任何网络".to_string();
             return self.switch_to(now, &st, "", Trigger::Disconnected, &why, dry_run);
@@ -619,6 +635,7 @@ impl Controller {
 
         let sample = self.prober.probe();
         if sample.health == Health::Unknown {
+            self.stat(&cur).healthy_since = None;
             return Decision {
                 sample: Some(sample),
                 reason: "探测暂时给不出结论，稍后重试".to_string(),
@@ -673,9 +690,9 @@ impl Controller {
         let cur = st.current.clone();
 
         // 用户自己动手了：停止验证，什么都不碰。
-        if !cur.is_empty() && cur != p.target && cur != p.previous && self.has_managed && !self.is_managed(&cur) {
+        if !cur.is_empty() && cur != p.target && cur != p.previous {
             self.pending = None;
-            self.suspended = true;
+            self.suspended = self.has_managed && !self.is_managed(&cur);
             self.event(now, "suspend", &cur, &p.target, Health::Unknown, Trigger::None, "检测到手动切换，已取消验证");
             return Some(Decision {
                 action: Action::Suspend,
@@ -697,14 +714,15 @@ impl Controller {
         }
 
         let sample = self.prober.probe();
-        if sample.health == Health::Unknown {
+        let awaiting_address = sample.reasons.contains(&Reason::NoAddress);
+        if (sample.health == Health::Unknown || awaiting_address) && self.clock.now_ms() < p.deadline {
             return Some(Decision {
                 sample: Some(sample),
                 reason: format!("正在验证 {}，探测暂时给不出结论", p.target),
                 ..Default::default()
             });
         }
-        if sample.health != Health::Failed {
+        if matches!(sample.health, Health::Healthy | Health::Degraded) {
             self.pending = None;
             self.last_switch = Some(now);
             self.record(&p.target, &sample, now);
@@ -715,8 +733,14 @@ impl Controller {
                 ..Default::default()
             });
         }
+        let now = self.clock.now_ms();
         self.penalize(&p.target, now);
-        self.event(now, "verify", &p.previous, &p.target, Health::Failed, Trigger::None, &format!("{} 已关联但没有外网", p.target));
+        let message = if sample.health == Health::Unknown || awaiting_address {
+            format!("{} 联网验证超时", p.target)
+        } else {
+            format!("{} 已关联但没有外网", p.target)
+        };
+        self.event(now, "verify", &p.previous, &p.target, Health::Failed, Trigger::None, &message);
         Some(self.after_verify_failure(now, st, &p, dry_run))
     }
 
@@ -734,12 +758,16 @@ impl Controller {
                     ..Default::default()
                 };
             }
-            self.event(now, "revert", &p.target, &p.previous, Health::Failed, Trigger::Failback, &format!("回切到 {} 失败，已退回 {}", p.target, p.previous));
+            self.pending = Some(PendingSwitch {
+                target: p.previous.clone(), previous: cur, kind: Action::Switch,
+                deadline: now + ms(self.cfg.verify_timeout), attempts: 1,
+            });
+            self.event(now, "revert", &p.target, &p.previous, Health::Failed, Trigger::Failback, &format!("回切到 {} 失败，正在验证能否退回 {}", p.target, p.previous));
             return Decision {
                 action: Action::Switch,
                 target: p.previous.clone(),
                 trigger: Trigger::Failback,
-                reason: format!("回切失败，已退回 {}", p.previous),
+                reason: format!("回切失败，正在验证能否退回 {}", p.previous),
                 ..Default::default()
             };
         }
@@ -842,34 +870,17 @@ impl Controller {
         if !self.cfg.failback || !self.has_managed || sample.health != Health::Healthy {
             return None;
         }
-        if let Some(last) = self.last_switch {
-            if now - last < ms(self.cfg.failback_stable) {
-                return None;
-            }
-        }
-        let pref = self.preferred()?;
-        if normalize(&pref) == normalize(cur) {
+        let healthy_since = self.stats.get(&normalize(cur))?.healthy_since?;
+        if now - healthy_since < ms(self.cfg.failback_stable) || !st.visible {
             return None;
         }
-        let mut visible = false;
-        let mut saved = false;
-        for n in &st.networks {
-            if normalize(&n.ssid) == normalize(&pref) {
-                visible = true;
-                saved = n.saved;
-                break;
-            }
-        }
-        if !visible || !saved {
+        let gap = self.cfg.min_switch_gap.max(self.cfg.cooldown);
+        if self.last_switch.is_some_and(|last| now - last < ms(gap)) {
             return None;
         }
-        if let Some(s) = self.stats.get(&normalize(&pref)) {
-            if let Some(until) = s.backoff_until {
-                if now < until {
-                    return None;
-                }
-            }
-        }
+        let preferred = normalize(&self.preferred()?);
+        let pref = self.rank(st, cur, now).into_iter()
+            .find(|candidate| candidate.eligible && normalize(&candidate.ssid) == preferred)?.ssid;
         let mut d = Decision {
             action: Action::Failback,
             target: pref.clone(),
@@ -1129,6 +1140,28 @@ impl Controller {
             }
         }
         Trigger::None
+    }
+
+    pub(crate) fn current(&self) -> &str {
+        &self.current
+    }
+
+    pub(crate) fn cancel_pending(&mut self) {
+        self.pending = None;
+        self.last_switch = Some(self.clock.now_ms());
+    }
+
+    pub(crate) fn preview(&mut self) -> Decision {
+        let stats = self.stats.clone();
+        let current = self.current.clone();
+        let suspended = self.suspended;
+        let emit = self.emit.take();
+        let decision = self.tick(true);
+        self.stats = stats;
+        self.current = current;
+        self.suspended = suspended;
+        self.emit = emit;
+        decision
     }
 
     /// 当前统计的只读视图。

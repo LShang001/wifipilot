@@ -1,6 +1,6 @@
 [package]
 name = "wifipilot-desktop"
-version = "0.3.2"
+version = "0.3.3"
 description = "WiFi 没网时自动换网的桌面端"
 edition = "2021"
 

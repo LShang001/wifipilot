@@ -62,7 +62,7 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
   const { daemon, status, samples, events, connection, config } = snapshot;
   const decision = daemon.last_decision;
   const health: Health = decision?.sample?.health ?? "unknown";
-  const current = status.current || connection.ssid || "未连接";
+  const current = connection.ssid || "未连接";
 
   const recent = useMemo(() => samples.slice(-60), [samples]);
 
@@ -189,7 +189,7 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
           </div>
           <div className="mt-2 text-lg font-semibold tabular-nums">{daemon.healthy_streak} 次</div>
           <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-            满 30 次后间隔翻倍
+            连续 3 次健康后至少每隔 30 秒评估
           </div>
         </Card>
 
@@ -213,7 +213,7 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
             {snapshot.source_ip || "未绑定"}
           </div>
           <div className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-            {snapshot.tunnel_up ? "检测到隧道网卡，已隔离" : "绑定 WiFi 网卡"}
+            {snapshot.source_ip ? "绑定 WiFi 网卡" : "等待 WiFi 网卡地址"}
           </div>
         </Card>
       </div>

@@ -551,11 +551,13 @@ fn failback_verifies_preferred_network() {
     cfg.failback_stable = Duration::from_secs(1);
     cfg.networks = managed(&["A", "B"]);
     let mut h = new_harness(cfg, state("B", vec![net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true)]));
+    assert_eq!(h.tick().action, Action::None);
     let d = h.tick();
     assert_eq!(d.action, Action::Failback);
     assert_eq!(d.target, "A");
     let d = h.tick();
     assert!(d.reason.contains("验证通过"), "实际：{}", d.reason);
+    assert_eq!(h.c.status().current, "A");
     assert_eq!(h.c.status().pending, "");
 }
 
@@ -566,13 +568,51 @@ fn failback_reverts_when_preferred_has_no_internet() {
     cfg.failback_stable = Duration::from_secs(1);
     cfg.networks = managed(&["A", "B"]);
     let mut h = new_harness(cfg, state("B", vec![net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true)]));
-    h.tick(); // 回切到 A
+    h.ticks(2); // B 满足稳定时长后回切到 A
     h.set_probe(failed());
+    h.dry_tick();
+    assert_eq!(h.wifi.switches(), vec!["A"]);
+    assert_eq!(h.c.status().pending, "A");
     let d = h.tick(); // A 没有外网，退回 B
     assert_eq!(d.action, Action::Switch);
     assert_eq!(d.target, "B");
     assert_eq!(h.wifi.switches(), vec!["A".to_string(), "B".to_string()]);
     assert!(h.backoff_of("A").is_some());
+    assert_eq!(h.c.status().pending, "B");
+    h.set_probe(healthy());
+    assert!(h.tick().reason.contains("验证通过"));
+    assert_eq!(h.c.status().current, "B");
+}
+
+#[test]
+fn failback_excludes_an_over_quota_preferred_network() {
+    let mut cfg = Config::default();
+    cfg.failback = true;
+    cfg.failback_stable = Duration::ZERO;
+    cfg.networks = managed(&["A", "B"]);
+    let preferred = Network { over_quota: true, ..net("A", 90, Band::Ghz5, true) };
+    let mut h = new_harness(cfg, state("B", vec![preferred, net("B", 80, Band::Ghz5, true)]));
+    assert_eq!(h.tick().action, Action::None);
+    assert!(h.wifi.switches().is_empty());
+}
+
+#[test]
+fn verification_waits_for_address_and_expires() {
+    let mut cfg = Config::default();
+    cfg.hard_fail_threshold = 1;
+    let timeout = cfg.verify_timeout;
+    let mut h = new_harness(cfg, state("A", vec![net("A", 70, Band::Ghz5, true), net("B", 90, Band::Ghz5, true)]));
+    h.set_probe(failed());
+    assert_eq!(h.tick().target, "B");
+    h.set_probe(Sample { health: Health::Failed, latency_ms: 0, reasons: vec![Reason::NoAddress] });
+    h.tick();
+    assert_eq!(h.c.status().pending, "B");
+    assert_eq!(h.wifi.switches(), vec!["B"]);
+    h.set_probe(unknown());
+    h.advance(timeout);
+    h.tick();
+    assert_ne!(h.c.status().pending, "B");
+    assert!(h.backoff_of("B").is_some());
 }
 
 #[test]

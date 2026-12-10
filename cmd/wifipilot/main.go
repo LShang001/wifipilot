@@ -1158,7 +1158,7 @@ func notifyFor(e policy.Event) (notification, bool) {
 	case "verify":
 		return notification{"切换验证失败", e.Message, tray.LevelWarning}, true
 	case "revert":
-		return notification{"已退回原网络", e.Message, tray.LevelWarning}, true
+		return notification{"回切失败，正在退回", e.Message, tray.LevelWarning}, true
 	case "failback":
 		return notification{"回切首选网络", e.SSID + " → " + e.Target, tray.LevelInfo}, true
 	case "error":
@@ -1474,26 +1474,36 @@ func resetTimer(t *time.Timer, d time.Duration) {
 	t.Reset(d)
 }
 
-// adaptiveHealthyTicks is how many consecutive healthy evaluations pass
-// before the daemon doubles its evaluation interval.
-const adaptiveHealthyTicks = 30
+// Start quiet monitoring after a short run of healthy evaluations.
+const adaptiveHealthyTicks = 3
+const quietProbeInterval = 30 * time.Second
 
 // stepInterval returns the interval to use for the next evaluation and the
 // updated healthy streak. While the current network keeps answering, the
 // daemon evaluates less often; any other verdict snaps back to the configured
-// interval, so a failure is still noticed within a couple of evaluations.
+// interval, so consecutive failure checks run at the configured cadence.
 func stepInterval(base time.Duration, adaptive bool, streak int, dec policy.Decision) (time.Duration, int) {
 	if !adaptive || dec.Action != policy.ActionNone || dec.Sample.Health != policy.Healthy {
 		return base, 0
 	}
-	streak++
-	if streak >= adaptiveHealthyTicks {
-		return base * 2, streak
+	streak = min(streak+1, adaptiveHealthyTicks)
+	if streak == adaptiveHealthyTicks {
+		return max(base, quietProbeInterval), streak
 	}
 	return base, streak
 }
 
 func runDaemon(c common, w *cliout.Writer, cfg config.File, dryRun, withTray, openSettings bool) int {
+	if !dryRun {
+		release, already, err := tray.AcquireDaemon()
+		if err != nil {
+			return fail(w, cliout.ExitError, fmt.Errorf("automatic controller guard: %w", err))
+		}
+		if already {
+			return fail(w, cliout.ExitError, errors.New("WiFiPilot automatic control is already running in this session"))
+		}
+		defer release()
+	}
 	a, err := c.newApp(cfg, os.Stdout)
 	if err != nil {
 		return fail(w, cliout.ExitError, err)
@@ -1560,15 +1570,20 @@ func runDaemon(c common, w *cliout.Writer, cfg config.File, dryRun, withTray, op
 	adaptive := cfg.AdaptiveInterval
 	interval := base
 	healthyStreak := 0
+	changes, stopWatching := netif.WatchChanges()
+	defer stopWatching()
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
+	var lastTick time.Time
 	tick := func() {
 		dec := a.Ctl.Tick(dryRun)
 		d.publish(dec)
 		interval, healthyStreak = stepInterval(base, adaptive, healthyStreak, dec)
+		lastTick = time.Now()
 	}
 	tick()
+	resetTimer(timer, interval)
 
 	for {
 		select {
@@ -1587,6 +1602,16 @@ func runDaemon(c common, w *cliout.Writer, cfg config.File, dryRun, withTray, op
 				d.icon.Stop()
 			}
 			return w.ExitCode()
+		case <-changes:
+			// A burst of Windows notifications must not inflate the failure streak.
+			if interval > base {
+				if remaining := time.Until(lastTick.Add(base)); remaining > 0 {
+					resetTimer(timer, remaining)
+				} else {
+					tick()
+					resetTimer(timer, interval)
+				}
+			}
 		case <-d.tickCh:
 			tick()
 			resetTimer(timer, interval)

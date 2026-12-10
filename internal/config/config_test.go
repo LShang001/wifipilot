@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -133,22 +134,15 @@ func TestSaveIntoDirectoryFails(t *testing.T) {
 func TestSaveFailureKeepsExistingFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
-	if err := Default().Save(path); err != nil {
-		t.Fatalf("save: %v", err)
-	}
-	before, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read: %v", err)
-	}
-	// A directory in the way of the temporary file makes the write fail
-	// before the rename, so the existing file must survive untouched.
-	if err := os.Mkdir(path+".tmp", 0o755); err != nil {
-		t.Fatalf("mkdir tmp: %v", err)
+	// An unreadable configuration format must survive so it can be repaired.
+	before := []byte(`{"traffic_quotas":`)
+	if err := os.WriteFile(path, before, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	f := Default()
 	f.CheckIntervalSec = 99
 	if err := f.Save(path); err == nil {
-		t.Fatal("save must fail when the temporary file cannot be written")
+		t.Fatal("save must fail when the existing configuration cannot be preserved")
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -156,6 +150,41 @@ func TestSaveFailureKeepsExistingFile(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Fatalf("the existing file was modified:\n%s\nwant:\n%s", after, before)
+	}
+}
+
+func TestSaveKeepsDesktopFieldsAndWritesEmptyArrays(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	fixture := `{"traffic_quotas":[{"ssid":"A","monthly_gb":7}],"daily_reset_time":"04:00","auto_update":false}`
+	if err := os.WriteFile(path, []byte(fixture), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.CheckIntervalSec = 15
+	if err := cfg.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["daily_reset_time"] != "04:00" || got["auto_update"] != false || got["check_interval_sec"] != float64(15) {
+		t.Fatalf("saved fields: %+v", got)
+	}
+	if quotas, ok := got["traffic_quotas"].([]any); !ok || len(quotas) != 1 {
+		t.Fatalf("missing traffic quotas: %+v", got)
+	}
+	for _, key := range []string{"networks", "metered"} {
+		if field, ok := got[key].([]any); !ok || len(field) != 0 {
+			t.Fatalf("%s must be an empty array: %+v", key, got[key])
+		}
 	}
 }
 

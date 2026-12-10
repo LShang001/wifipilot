@@ -61,6 +61,7 @@ export default function App() {
     }
   });
   const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -106,13 +107,15 @@ export default function App() {
 
   const health: Health = snapshot?.daemon.last_decision?.sample?.health ?? "unknown";
   const daemon = snapshot?.daemon;
-  const current = snapshot?.status.current || "未连接";
+  const current = snapshot?.connection.ssid || "未连接";
 
   const evaluateNow = async () => {
+    setPreview(null);
     setBusy(true);
     try {
-      await api.evaluate(false);
-      await refresh();
+      const { decision } = await api.evaluate(false);
+      setPreview(decision.reason);
+      setError(null);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -272,6 +275,15 @@ export default function App() {
         {error && (
           <div className="border-b border-rose-200 bg-rose-50 px-6 py-2 text-xs text-rose-700 dark:border-rose-900/60 dark:bg-rose-950/40 dark:text-rose-300">
             {error}
+          </div>
+        )}
+
+        {preview && (
+          <div role="status" className="flex items-center justify-between gap-4 border-b border-zinc-200 px-6 py-2 text-xs dark:border-zinc-800">
+            <span>手动评估 · {preview}</span>
+            <button type="button" className="shrink-0 text-zinc-500 hover:underline dark:text-zinc-400" onClick={() => setPreview(null)}>
+              关闭
+            </button>
           </div>
         )}
 

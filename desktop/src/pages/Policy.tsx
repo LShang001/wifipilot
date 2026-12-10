@@ -144,12 +144,12 @@ export default function Policy({ snapshot, onRefresh }: Props) {
       <Card>
         <CardHeader title="评估节奏与冷却" description="多久评估一次、两次切换之间至少隔多久" />
         <div className="divide-y divide-zinc-100 px-5 pb-2 dark:divide-zinc-800/70">
-          <Field label="评估间隔" hint="守护线程每隔这么久评估一次当前网络。">
+          <Field label="评估间隔" hint="启动、发现异常或关闭放缓时使用这个间隔。">
             <NumberField value={draft.check_interval_sec} onChange={(v) => set("check_interval_sec", v)} min={1} unit="秒" />
           </Field>
           <Field
             label="稳定后放缓"
-            hint="连续 30 次健康评估后把间隔翻倍，异常时立刻恢复。"
+            hint="连续 3 次健康后，至少每隔 30 秒评估一次。Windows 网卡或地址变化时可提前评估。"
           >
             <Switch checked={draft.adaptive_interval} onChange={(v) => set("adaptive_interval", v)} label="稳定后放缓" />
           </Field>

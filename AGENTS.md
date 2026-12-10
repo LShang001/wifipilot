@@ -32,16 +32,26 @@ go build -o .\bin\wifipilot.exe ./cmd/wifipilot
 ```powershell
 cd desktop
 pnpm install
-pnpm tauri dev        # 开发
-pnpm tauri build      # 打包
+pnpm tauri dev                     # 开发
+pnpm tauri build --bundles nsis    # 打包（bundle.active=false，不带 --bundles 只编译 exe、不出安装包）
 ```
+
+一键打包与环境自检：
+
+```powershell
+pwsh desktop\scripts\build-installer.ps1          # 补 PATH、读签名密钥、校验三处版本、出 NSIS 包并核对
+pwsh desktop\scripts\build-installer.ps1 -NoSign  # 没配更新签名时（产物不能用于自动更新）
+pwsh desktop\scripts\doctor.ps1                   # 只读自检：两套实现工具链、WebView2、签名密钥、版本一致性
+```
+
+部署到另一台 Windows：`pwsh desktop\scripts\deploy-remote.ps1 -Target <ssh 别名> [-Setup <安装包>]`，经 SSH 静默安装、写 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 自启，并用一次性计划任务在交互会话启动（核对属于目标用户的交互会话和同一进程存活，见 pit-015）。
 
 Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 前端类型检查：`cd desktop && pnpm typecheck`。
 
 打包签名：`desktop/scripts/sign-windows.ps1`，由 `WIFIPILOT_SIGN_THUMBPRINT` 等环境变量驱动，不设指纹时跳过并照常打包。signCommand 的工作目录是 `desktop/src-tauri`，脚本路径要写成 `..\scripts\sign-windows.ps1`。在 PowerShell 7 的环境里打包时，脚本会剔除 PSModulePath 里的 PowerShell 7 模块目录，否则 Windows PowerShell 5.1 加载不了 `Cert:` 驱动与 `Get-AuthenticodeSignature`。
 
-更新签名：`tauri.conf.json` 的 `createUpdaterArtifacts` 让打包顺带产出现代码的 `latest.json` 与 `.sig`，这一步要 minisign 私钥，从环境变量 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 读（本机路径见 `LOCAL_ENV.md`，CI 走同名 Secret）。两个变量没设时 `pnpm tauri build` 直接失败，不会产出一个装不上更新的安装包；只跑 `cargo build` 不受影响。
+更新签名：`tauri.conf.json` 的 `createUpdaterArtifacts` 让 Tauri 打包生成签名 `.sig`，需要 minisign 私钥。`latest.json` 由 `.github/workflows/release.yml` 中的 `tauri-action` 生成；本机 `build-installer.ps1` 会核对安装包和签名文件是否生成。打包脚本从环境变量 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 读（本机路径见 `LOCAL_ENV.md`，CI 走同名 Secret；`desktop/scripts/build-installer.ps1` 会自动从 `~/.tauri/wifipilot.key(.password)` 读入）。两个变量没设且走裸 `pnpm tauri build` 时直接失败，不会产出一个装不上更新的安装包；只跑 `cargo build` 不受影响。
 
 自动构建：`.github/workflows/ci.yml`（push/PR 跑两套实现的测试）与 `release.yml`（推 `v*` tag 出草稿 Release）。runner 上用 MSVC 工具链（`RUSTUP_TOOLCHAIN` 覆盖 `rust-toolchain.toml` 的 gnu），发版前 `tauri.conf.json`、`Cargo.toml`、`package.json` 三处版本要一起改，tag 和 `tauri.conf.json` 不一致会失败。签名证书走三个 Secret（PFX base64、密码、指纹），见 `release.yml` 顶部注释。
 
@@ -64,6 +74,9 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 | `desktop/src-tauri/src/state.rs` | 守护循环、事件广播与命令之间的接线 |
 | `desktop/src-tauri/src/update.rs` | 自动更新线程：定时查 Release、验签、安装前落盘流量；公钥在 `tauri.conf.json` |
 | `desktop/scripts/sign-windows.ps1` | 打包签名脚本，`tauri.conf.json` 的 `signCommand` 调用它 |
+| `desktop/scripts/build-installer.ps1` | 本机一键打包入口：补 PATH、读签名密钥、校验三处版本、`--bundles nsis`、核对产物 |
+| `desktop/scripts/doctor.ps1` | 只读环境自检（两套实现工具链、WebView2、签名密钥、版本一致性），FAIL 时退出码非零 |
+| `desktop/scripts/deploy-remote.ps1` | SSH 部署到另一台 Windows：静默安装、写 Run 自启、交互会话启动，回读 KEY=VALUE 核对 |
 | `.github/workflows/` | `ci.yml` 跑测试，`release.yml` 推 tag 出草稿 Release；改版本号要三处同步 |
 
 ## 原则
@@ -99,3 +112,6 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 - `[pit-011]` 命令行版的 `version` 曾是写死的常量，Release 产物叫 v0.3.0 但 `wifipilot version` 报 0.2.0 — 改成 `var version = "dev"` 由 `-ldflags -X` 注入，工作流构建后立刻核对与 tag 一致
 - `[pit-012]` 本机 gnu 工具链编出的桌面版动态依赖 `WebView2Loader.dll`（MSVC 是静态链接，CI 产物没这问题）— 从 pwsh 启动能跑是因为环境能解析到它，用 WMI 或开机自启启动时找不到 DLL 就静默退出、无崩溃事件、日志一行不写；本机验证要把 `target\release\WebView2Loader.dll` 一起放到 exe 旁边
 - `[pit-013]` 桌面版日志默认路径与安装目录撞车 — 日志写 `%LocalAppData%\wifipilot\logs`，NSIS 把程序装到 `%LocalAppData%\WiFiPilot`，Windows 路径不分大小写，日志直接落进安装目录、卸载时会被连带删掉；0.3.2 起日志改到 `%AppData%\wifipilot\logs`，启动时 `config::migrate_legacy_log()` 搬一次旧日志。改任何 `%LocalAppData%` 下的默认路径前先核对安装目录
+- `[pit-014]` `bundle.active=false` 时裸 `pnpm tauri build` 只编译 exe、不出安装包（exit 0，容易误判成功）— 必须 `--bundles nsis`；本机用 `desktop/scripts/build-installer.ps1` 固定这个参数
+- `[pit-015]` 远程启动桌面程序若用 SSH 或非交互进程，进程会落在 Session 0（不可见、托盘不出）或直接被回收 — 用一次性计划任务 + `New-ScheduledTaskPrincipal -LogonType Interactive`（`Register-ScheduledTask` **没有** `-LogonType` 参数，写了报「找不到与参数名称匹配」），启动后回读实际交互 SessionId 与同一 PID 存活才算真启动（会话编号可大于 1）
+- `[pit-016]` 桌面版日志文件启动后为 0 字节是正常的 — `logx.rs` 只在策略事件时写入；验收运行态看同一进程存活、交互会话编号和工作集，不要拿日志为空当启动失败

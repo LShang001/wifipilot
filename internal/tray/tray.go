@@ -61,4 +61,11 @@ func New(h Handler) (Tray, error) { return newTray(h) }
 
 // AcquireInstance keeps a single tray per user session. When another instance
 // already holds the lock it reports alreadyRunning and returns a no-op release.
-func AcquireInstance() (release func(), alreadyRunning bool, err error) { return acquireInstance() }
+func AcquireInstance() (release func(), alreadyRunning bool, err error) {
+	return acquireInstance(`Local\wifipilot.tray.singleton`)
+}
+
+// AcquireDaemon prevents two automatic controllers from competing in one session.
+func AcquireDaemon() (release func(), alreadyRunning bool, err error) {
+	return acquireInstance(`Local\wifipilot.daemon.singleton`)
+}

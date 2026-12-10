@@ -313,6 +313,13 @@ impl Windows {
     }
 
     /// 列出所有无线网卡。
+    pub fn selected_guid(&self) -> Result<String, String> {
+        let session = self.open()?;
+        let guid = session.guid.to_string();
+        session.close();
+        Ok(guid)
+    }
+
     pub fn adapters(&self) -> Result<Vec<AdapterInfo>, String> {
         let mut negotiated: u32 = 0;
         let mut handle: Handle = 0;

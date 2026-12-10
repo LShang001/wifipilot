@@ -30,12 +30,14 @@ where
 
 /// 一次性拿到界面需要的全部状态，外加更新线程的状态。
 #[tauri::command]
-pub fn snapshot(state: S, upd: U) -> serde_json::Value {
-    let mut v = state.snapshot();
-    if let Some(obj) = v.as_object_mut() {
-        obj.insert("update".to_string(), serde_json::to_value(upd.status()).unwrap_or_default());
-    }
-    v
+pub async fn snapshot(state: S<'_>, upd: U<'_>) -> Result<serde_json::Value, String> {
+    let shared = state.inner().clone();
+    let updater = upd.inner().clone();
+    blocking(move || {
+        let mut snapshot = shared.snapshot();
+        snapshot["update"] = serde_json::to_value(updater.status()).unwrap_or_default();
+        snapshot
+    }).await
 }
 
 /// 立刻查一次新版本。只查不装，结果走 `update` 事件和快照回来。
@@ -85,10 +87,14 @@ pub async fn probe_endpoints(state: S<'_>) -> Result<serde_json::Value, String> 
 pub async fn evaluate(state: S<'_>, apply: bool) -> Result<serde_json::Value, String> {
     let shared = state.inner().clone();
     blocking(move || {
-        let dec = shared.evaluate(apply);
-        serde_json::json!({ "decision": dec })
+        let dec = if apply {
+            crate::state::run_tick(&shared).ok_or_else(|| "守护已暂停".to_string())?
+        } else {
+            shared.preview()
+        };
+        Ok(serde_json::json!({ "decision": dec }))
     })
-    .await
+    .await?
 }
 
 /// 连接到某个已保存的网络。
@@ -96,7 +102,7 @@ pub async fn evaluate(state: S<'_>, apply: bool) -> Result<serde_json::Value, St
 pub async fn switch(state: S<'_>, ssid: String) -> Result<serde_json::Value, String> {
     let shared = state.inner().clone();
     blocking(move || {
-        shared.platform.wifi().connect(&ssid)?;
+        shared.manual_switch(&ssid)?;
         Ok(serde_json::json!({ "switched_to": ssid }))
     })
     .await?
@@ -116,15 +122,22 @@ pub struct DaemonPatch {
 
 /// 改守护状态：暂停或恢复、演练或真实切换。
 #[tauri::command]
-pub fn set_daemon(state: S, patch: DaemonPatch) -> crate::state::DaemonState {
-    let mut d = state.daemon.lock().unwrap();
-    if let Some(running) = patch.running {
-        d.running = running;
-    }
-    if let Some(dry) = patch.dry_run {
-        d.dry_run = dry;
-    }
-    d.clone()
+pub async fn set_daemon(state: S<'_>, patch: DaemonPatch) -> Result<crate::state::DaemonState, String> {
+    let shared = state.inner().clone();
+    blocking(move || {
+        let _policy = shared.ctl.lock().unwrap();
+        let mut d = shared.daemon.lock().unwrap();
+        if let Some(running) = patch.running {
+            d.running = running;
+        }
+        if let Some(dry) = patch.dry_run {
+            d.dry_run = dry;
+        }
+        d.interval_ms = d.base_interval_ms;
+        d.healthy_streak = 0;
+        let _ = shared.ctl_tx.send(crate::state::Ctl::Reschedule);
+        d.clone()
+    }).await
 }
 
 /// 读配置与它的路径。
@@ -143,15 +156,7 @@ pub fn config_get(state: S) -> serde_json::Value {
 pub async fn config_save(state: S<'_>, config: config::File) -> Result<serde_json::Value, String> {
     let shared = state.inner().clone();
     blocking(move || {
-        config.validate()?;
-        config.save(&shared.cfg_path)?;
-        shared.platform.set_config(config.clone())?;
-        shared.ctl.lock().unwrap().set_config(config.policy());
-        let base = shared.platform.config().policy().check_interval;
-        let mut d = shared.daemon.lock().unwrap();
-        d.base_interval_ms = base.as_millis() as u64;
-        d.interval_ms = d.base_interval_ms;
-        d.healthy_streak = 0;
+        shared.save_config(config)?;
         Ok(serde_json::json!({ "saved": true }))
     })
     .await?
@@ -162,10 +167,7 @@ pub async fn config_save(state: S<'_>, config: config::File) -> Result<serde_jso
 pub async fn config_reset(state: S<'_>) -> Result<serde_json::Value, String> {
     let shared = state.inner().clone();
     blocking(move || {
-        let cfg = config::File::default();
-        cfg.save(&shared.cfg_path)?;
-        shared.platform.set_config(cfg.clone())?;
-        shared.ctl.lock().unwrap().set_config(cfg.policy());
+        shared.save_config(config::File::default())?;
         Ok(serde_json::json!({ "reset": true }))
     })
     .await?

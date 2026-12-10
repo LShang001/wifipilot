@@ -5,6 +5,8 @@ package netif
 import (
 	"errors"
 	"net"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 )
@@ -12,6 +14,12 @@ import (
 var (
 	iphlpapi                 = syscall.NewLazyDLL("iphlpapi.dll")
 	procGetAdaptersAddresses = iphlpapi.NewProc("GetAdaptersAddresses")
+	procNotifyInterface      = iphlpapi.NewProc("NotifyIpInterfaceChange")
+	procNotifyAddress        = iphlpapi.NewProc("NotifyUnicastIpAddressChange")
+	procCancelNotification   = iphlpapi.NewProc("CancelMibChangeNotify2")
+	watchers                 sync.Map
+	nextWatcher              atomic.Uintptr
+	networkChangedCallback   = syscall.NewCallback(networkChanged)
 )
 
 const (
@@ -23,6 +31,37 @@ const (
 	ifTypeIEEE80211     = 71
 	afInet              = 2
 )
+
+func networkChanged(id, _, _ uintptr) uintptr {
+	if value, ok := watchers.Load(id); ok {
+		select {
+		case value.(chan struct{}) <- struct{}{}:
+		default:
+		}
+	}
+	return 0
+}
+
+// WatchChanges delivers coalesced IPv4 interface and address changes. These
+// signals wake the prober; they do not establish Internet reachability.
+func WatchChanges() (<-chan struct{}, func()) {
+	ch := make(chan struct{}, 1)
+	id := nextWatcher.Add(1)
+	watchers.Store(id, ch)
+	var handles []uintptr
+	for _, proc := range []*syscall.LazyProc{procNotifyInterface, procNotifyAddress} {
+		var handle uintptr
+		if code, _, _ := proc.Call(afInet, networkChangedCallback, id, 0, uintptr(unsafe.Pointer(&handle))); code == 0 {
+			handles = append(handles, handle)
+		}
+	}
+	return ch, func() {
+		watchers.Delete(id)
+		for _, handle := range handles {
+			procCancelNotification.Call(handle)
+		}
+	}
+}
 
 // Adapter is one network adapter as Windows reports it.
 type Adapter struct {
