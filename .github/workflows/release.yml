@@ -167,3 +167,33 @@ jobs:
           if (-not ($assets | Where-Object { $_ -like '*x64-setup.exe' })) { throw "Release 里缺少安装包 x64-setup.exe" }
           if (-not ($assets | Where-Object { $_ -like '*x64-setup.exe.sig' })) { throw "Release 里缺少安装包签名 .sig" }
           Write-Host "Release $tag 产物齐全：$($assets -join ', ')"
+
+      # tauri-action 在草稿阶段生成 latest.json 时拿不到 browser_download_url，
+      # 会把 url 写成 api.github.com 的 asset 元数据地址——那个地址返回的是 JSON，
+      # 自动更新拉到它必然验签/安装失败。这里统一改写成标准下载地址并覆盖上传。
+      - name: 修正 latest.json 的下载地址
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $tag.TrimStart('v')
+          $base = "https://github.com/${{ github.repository }}/releases/download/$tag/WiFiPilot_${ver}_x64-setup.exe"
+          $dir = Join-Path $env:RUNNER_TEMP 'latestjson'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $path = Join-Path $dir 'latest.json'
+          gh release download $tag --pattern latest.json --dir $dir --clobber
+          $lj = Get-Content $path -Raw | ConvertFrom-Json
+          foreach ($p in $lj.platforms.PSObject.Properties) { $p.Value.url = $base }
+          [IO.File]::WriteAllText($path, ($lj | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
+          gh release upload $tag $path --clobber
+
+          # 回读校验：留着 api.github.com 就直接失败，免得发出一个装不上的更新。
+          gh release download $tag --pattern latest.json --dir $dir --clobber
+          $check = Get-Content $path -Raw | ConvertFrom-Json
+          foreach ($p in $check.platforms.PSObject.Properties) {
+            if ($p.Value.url -notlike '*/releases/download/*') {
+              throw "latest.json 的下载地址仍是 $($p.Value.url)"
+            }
+          }
+          Write-Host "latest.json 已修正：$base"
