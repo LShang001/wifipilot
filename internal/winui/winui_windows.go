@@ -27,6 +27,7 @@ var (
 	procPostQuitMessage               = user32.NewProc("PostQuitMessage")
 	procPostMessageW                  = user32.NewProc("PostMessageW")
 	procSendMessageW                  = user32.NewProc("SendMessageW")
+	procSendMessageTimeoutW           = user32.NewProc("SendMessageTimeoutW")
 	procShowWindow                    = user32.NewProc("ShowWindow")
 	procSetForegroundWindow           = user32.NewProc("SetForegroundWindow")
 	procDestroyWindow                 = user32.NewProc("DestroyWindow")
@@ -302,6 +303,27 @@ func PostMessage(hwnd uintptr, msg uint32, w, l uintptr) {
 func SendMessage(hwnd uintptr, msg uint32, w, l uintptr) uintptr {
 	r, _, _ := procSendMessageW.Call(hwnd, uintptr(msg), w, l)
 	return r
+}
+
+// SendMessageTimeout 发一条消息，最多等 ms 毫秒。ok 为 false 表示超时或窗口无响应，
+// 调用方应按「状态未知」处理，不要当成 0。
+//
+// 跨进程读窗口状态必须用它：另一个进程卡住时 SendMessage 会把调用方一起挂死。
+func SendMessageTimeout(hwnd uintptr, msg uint32, w, l uintptr, ms uint32) (uintptr, bool) {
+	const (
+		smtBlock        = 0x0001
+		smtAbortIfHung  = 0x0002
+	)
+	var out uintptr
+	r, _, _ := procSendMessageTimeoutW.Call(
+		hwnd, uintptr(msg), w, l,
+		uintptr(smtBlock|smtAbortIfHung), uintptr(ms),
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if r == 0 {
+		return 0, false
+	}
+	return out, true
 }
 
 // Show shows or hides a window.

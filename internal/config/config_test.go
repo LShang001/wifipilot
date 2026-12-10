@@ -350,15 +350,53 @@ func TestDefaultPaths(t *testing.T) {
 	if err != nil {
 		t.Skipf("no config directory: %v", err)
 	}
-	wantLog := filepath.Join(cacheDir, "wifipilot", "logs", "wifipilot.jsonl")
+	// 日志与桌面版同址：%AppData%\wifipilot\logs。不能落在 %LocalAppData%\wifipilot，
+	// 那是桌面版的安装目录（pit-013）。旧位置只作为搬迁来源保留。
+	wantLog := filepath.Join(configDir, "wifipilot", "logs", "wifipilot.jsonl")
 	if got := DefaultLogPath(); got != wantLog {
 		t.Errorf("DefaultLogPath() = %q, want %q", got, wantLog)
 	}
-	if !strings.HasPrefix(DefaultLogPath(), cacheDir) {
-		t.Errorf("the log must live under the cache directory %q", cacheDir)
+	if strings.HasPrefix(DefaultLogPath(), cacheDir) {
+		t.Errorf("the log must not live under the cache directory %q (it collides with the installer)", cacheDir)
+	}
+	wantLegacy := filepath.Join(cacheDir, "wifipilot", "logs", "wifipilot.jsonl")
+	legacy := legacyLogPaths()
+	if len(legacy) == 0 || legacy[0] != wantLegacy {
+		t.Errorf("legacyLogPaths() = %v, want %q first", legacy, wantLegacy)
 	}
 	wantCfg := filepath.Join(configDir, "wifipilot", "config.json")
 	if got := DefaultPath(); got != wantCfg {
 		t.Errorf("DefaultPath() = %q, want %q", got, wantCfg)
+	}
+}
+
+func TestLoadOrRecoverKeepsTheBrokenFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(path, []byte("{broken"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	cfg, warn := LoadOrRecover(path)
+	if warn == "" {
+		t.Fatal("a broken file must produce a warning")
+	}
+	if cfg.CheckIntervalSec != Default().CheckIntervalSec {
+		t.Errorf("recovered config = %d interval; want the default", cfg.CheckIntervalSec)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Error("the broken file must be renamed out of the way")
+	}
+	matches, _ := filepath.Glob(path + ".bad-*")
+	if len(matches) != 1 {
+		t.Errorf("backups = %v; want exactly one", matches)
+	}
+
+	// 正常文件不应走到恢复路径。
+	good := filepath.Join(dir, "good.json")
+	if err := os.WriteFile(good, []byte(`{"check_interval_sec":5}`), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if _, warn := LoadOrRecover(good); warn != "" {
+		t.Errorf("a valid file must not warn: %q", warn)
 	}
 }

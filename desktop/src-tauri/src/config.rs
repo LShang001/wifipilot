@@ -76,6 +76,11 @@ pub struct File {
     /// 发现新版本时自动下载、验签、覆盖安装并重启。关掉后只在设置页和通知里提示。
     #[serde(default = "d_true")]
     pub auto_update: bool,
+    /// 自动安装允许进行的本地时间段，写成「HH:MM-HH:MM」。
+    /// 默认 `00:00-00:00` 表示不限：发现新版本就装。
+    /// 想只在自己不用电脑的时候装（例如只在凌晨），把它改成 `01:00-05:00` 之类即可。
+    #[serde(default = "d_auto_update_window")]
+    pub auto_update_window: String,
     #[serde(flatten)]
     extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
@@ -115,6 +120,28 @@ fn d_true() -> bool { true }
 fn d_verify_timeout() -> i32 { 30 }
 fn d_probe_timeout() -> i32 { 5 }
 fn d_daily_reset_time() -> String { "00:00".to_string() }
+fn d_auto_update_window() -> String { "00:00-00:00".to_string() }
+
+/// 把「HH:MM-HH:MM」解析成两个从零点起的分钟数。格式不对返回 None。
+pub fn parse_window(s: &str) -> Option<(u32, u32)> {
+    let (start, end) = s.trim().split_once('-')?;
+    let start = parse_hhmm(start)?;
+    let end = parse_hhmm(end)?;
+    Some((start, end))
+}
+
+/// 给定「现在多少分钟」，判断是否落在时间窗内。
+/// 起止相等视为全天；起点晚于终点表示跨零点（例如 23:00-01:00）。
+pub fn in_window(now_minutes: u32, start: u32, end: u32) -> bool {
+    if start == end {
+        return true;
+    }
+    if start < end {
+        now_minutes >= start && now_minutes < end
+    } else {
+        now_minutes >= start || now_minutes < end
+    }
+}
 
 /// 把「HH:MM」解析成从零点起的分钟数。格式不对返回 None。
 pub fn parse_hhmm(s: &str) -> Option<u32> {
@@ -171,6 +198,7 @@ impl Default for File {
             traffic_quotas: Vec::new(),
             daily_reset_time: d_daily_reset_time(),
             auto_update: true,
+            auto_update_window: d_auto_update_window(),
             extra: Default::default(),
         }
     }
@@ -283,10 +311,72 @@ impl File {
         }
     }
 
+    /// 读配置。文件坏了不静默丢配置：改名留底后用默认值继续跑，返回一条可写进日志的说明。
+    /// 返回值第二项非空表示发生过恢复，调用方应把它记进日志。
+    pub fn load_or_recover(path: &Path) -> (File, Option<String>) {
+        match File::load(path) {
+            Ok(f) => (f, None),
+            Err(e) => {
+                let backup = path.with_extension(format!(
+                    "json.bad-{}",
+                    chrono::Local::now().format("%Y%m%d%H%M%S%f")
+                ));
+                let moved = std::fs::rename(path, &backup).is_ok();
+                let mut note = format!("配置读取失败（{e}），已按默认配置启动");
+                if moved {
+                    note.push_str(&format!("，原文件留底在 {}", backup.display()));
+                }
+                (File::default(), Some(note))
+            }
+        }
+    }
+
     /// 同时校验文件字段与推导出的策略配置。
+    ///
+    /// 数值一律「拒绝」而不是悄悄夹到边界：写错一个 0 被改成 1 秒，
+    /// 会退化成每秒一次全量扫描，比直接报错难查得多。
     pub fn validate(&self) -> Result<(), String> {
-        if self.probe_timeout_sec <= 0 {
-            return Err("probe_timeout_sec 必须为正".into());
+        if !(1..=3600).contains(&self.check_interval_sec) {
+            return Err(format!("check_interval_sec 必须在 1 到 3600 之间，现在是 {}", self.check_interval_sec));
+        }
+        if !(1..=100).contains(&self.hard_fail_threshold) {
+            return Err(format!("hard_fail_threshold 必须在 1 到 100 之间，现在是 {}", self.hard_fail_threshold));
+        }
+        if !(1..=200).contains(&self.intermittent_window) {
+            return Err(format!("intermittent_window 必须在 1 到 200 之间，现在是 {}", self.intermittent_window));
+        }
+        if self.intermittent_threshold < 1 || self.intermittent_threshold > self.intermittent_window {
+            return Err("intermittent_threshold 必须在 1 到 intermittent_window 之间".into());
+        }
+        if !(1..=86_400).contains(&self.slow_window_sec) {
+            return Err(format!("slow_window_sec 必须在 1 到 86400 之间，现在是 {}", self.slow_window_sec));
+        }
+        if !(1..=60_000).contains(&self.slow_latency_ms) {
+            return Err(format!("slow_latency_ms 必须在 1 到 60000 之间，现在是 {}", self.slow_latency_ms));
+        }
+        if !(0..=86_400).contains(&self.cooldown_sec) {
+            return Err(format!("cooldown_sec 必须在 0 到 86400 之间，现在是 {}", self.cooldown_sec));
+        }
+        if !(0..=3600).contains(&self.min_switch_gap_sec) {
+            return Err(format!("min_switch_gap_sec 必须在 0 到 3600 之间，现在是 {}", self.min_switch_gap_sec));
+        }
+        if !(0..=86_400).contains(&self.failback_stable_sec) {
+            return Err(format!("failback_stable_sec 必须在 0 到 86400 之间，现在是 {}", self.failback_stable_sec));
+        }
+        if !(1..=3600).contains(&self.backoff_base_sec) {
+            return Err(format!("backoff_base_sec 必须在 1 到 3600 之间，现在是 {}", self.backoff_base_sec));
+        }
+        if self.backoff_max_sec < self.backoff_base_sec || self.backoff_max_sec > 86_400 {
+            return Err(format!(
+                "backoff_max_sec 必须在 {} 到 86400 之间，现在是 {}",
+                self.backoff_base_sec, self.backoff_max_sec
+            ));
+        }
+        if !(1..=600).contains(&self.verify_timeout_sec) {
+            return Err(format!("verify_timeout_sec 必须在 1 到 600 之间，现在是 {}", self.verify_timeout_sec));
+        }
+        if !(1..=60).contains(&self.probe_timeout_sec) {
+            return Err(format!("probe_timeout_sec 必须在 1 到 60 之间，现在是 {}", self.probe_timeout_sec));
         }
         for p in &self.probes {
             if p.url.is_empty() {
@@ -314,6 +404,12 @@ impl File {
                 self.daily_reset_time
             ));
         }
+        if parse_window(&self.auto_update_window).is_none() {
+            return Err(format!(
+                "auto_update_window 要写成「HH:MM-HH:MM」，现在是 {}",
+                self.auto_update_window
+            ));
+        }
         self.policy().validate()
     }
 
@@ -338,6 +434,11 @@ impl File {
     /// 日限额每天清零的时刻，从零点起的分钟数。写坏了按零点算。
     pub fn daily_reset_minutes(&self) -> u32 {
         parse_hhmm(&self.daily_reset_time).unwrap_or(0)
+    }
+
+    /// 自动安装时间窗，两个从零点起的分钟数。写坏了返回 None（调用方按不自动安装处理）。
+    pub fn auto_update_window_minutes(&self) -> Option<(u32, u32)> {
+        parse_window(&self.auto_update_window)
     }
 
     pub fn probe_options(&self) -> probe::Options {
@@ -380,6 +481,76 @@ mod tests {
         assert!(f.validate().is_ok());
         assert_eq!(f.policy().hard_fail_threshold, 3);
         assert!(f.policy().exclude_hotspot);
+        assert_eq!(f.auto_update_window, "00:00-00:00");
+        assert!(f.auto_update);
+    }
+
+    #[test]
+    fn update_window_parses_and_wraps_midnight() {
+        assert_eq!(parse_window("01:00-05:00"), Some((60, 300)));
+        assert_eq!(parse_window(" 23:30 - 01:15 "), Some((1410, 75)));
+        assert_eq!(parse_window("00:00-00:00"), Some((0, 0)));
+        assert_eq!(parse_window("25:00-05:00"), None);
+        assert_eq!(parse_window("01:00"), None);
+        assert_eq!(parse_window(""), None);
+    }
+
+    #[test]
+    fn update_window_boundaries() {
+        // 起止相等表示全天。
+        assert!(in_window(0, 0, 0));
+        assert!(in_window(1439, 0, 0));
+        // 普通区间含起点、不含终点。
+        assert!(in_window(60, 60, 300));
+        assert!(!in_window(59, 60, 300));
+        assert!(!in_window(300, 60, 300));
+        // 跨零点。
+        assert!(in_window(1430, 1410, 75));
+        assert!(in_window(10, 1410, 75));
+        assert!(!in_window(600, 1410, 75));
+    }
+
+    #[test]
+    fn validate_rejects_zero_and_out_of_range_instead_of_clamping() {
+        // 桌面版以前会把这些值静默夹到 1，结果 1 秒一次全量扫描。
+        let cases: Vec<(&str, Box<dyn Fn(&mut File)>)> = vec![
+            ("check_interval_sec", Box::new(|f: &mut File| f.check_interval_sec = 0)),
+            ("hard_fail_threshold", Box::new(|f: &mut File| f.hard_fail_threshold = 0)),
+            ("intermittent_window", Box::new(|f: &mut File| f.intermittent_window = 0)),
+            ("slow_window_sec", Box::new(|f: &mut File| f.slow_window_sec = 0)),
+            ("slow_latency_ms", Box::new(|f: &mut File| f.slow_latency_ms = 0)),
+            ("backoff_base_sec", Box::new(|f: &mut File| f.backoff_base_sec = 0)),
+            ("verify_timeout_sec", Box::new(|f: &mut File| f.verify_timeout_sec = 0)),
+            ("probe_timeout_sec", Box::new(|f: &mut File| f.probe_timeout_sec = 0)),
+            ("check_interval_sec 上限", Box::new(|f: &mut File| f.check_interval_sec = 100_000)),
+            ("auto_update_window", Box::new(|f: &mut File| f.auto_update_window = "晚上".into())),
+        ];
+        for (name, mutate) in cases {
+            let mut f = File::default();
+            mutate(&mut f);
+            assert!(f.validate().is_err(), "{name} 非法时 validate 必须报错");
+        }
+    }
+
+    #[test]
+    fn load_or_recover_keeps_the_broken_file() {
+        let dir = std::env::temp_dir().join("wifipilot-config-recover");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, b"{broken").unwrap();
+
+        let (f, note) = File::load_or_recover(&path);
+        assert_eq!(f.check_interval_sec, File::default().check_interval_sec);
+        assert!(note.is_some(), "恢复时要给出一条可写日志的说明");
+        assert!(!path.exists(), "坏文件应改名留底");
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("config.json.bad-"))
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

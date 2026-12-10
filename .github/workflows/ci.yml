@@ -11,6 +11,10 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 只读工作流：CI 不需要写仓库、写 Release。
+permissions:
+  contents: read
+
 jobs:
   desktop:
     name: 桌面版测试
@@ -41,12 +45,32 @@ jobs:
         with:
           workspaces: desktop/src-tauri
 
+      - name: 三处版本一致
+        shell: pwsh
+        run: |
+          # 发版前必须三处同步，这里提前拦住「改了 tag 却漏改版本号」。
+          $tauri = (Get-Content desktop/src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          $cargo = (Select-String -Path desktop/src-tauri/Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $pkg = (Get-Content desktop/package.json -Raw | ConvertFrom-Json).version
+          if ($tauri -ne $cargo -or $tauri -ne $pkg) {
+            throw "版本不一致：tauri.conf.json=$tauri Cargo.toml=$cargo package.json=$pkg"
+          }
+          "versions agree: $tauri"
+
       - name: Rust 单测
         run: cargo test --lib
         working-directory: desktop/src-tauri
 
+      - name: Rust 全目标检查
+        run: cargo check --all-targets
+        working-directory: desktop/src-tauri
+
       - name: 前端类型检查
         run: pnpm typecheck
+        working-directory: desktop
+
+      - name: 前端生产构建
+        run: pnpm build
         working-directory: desktop
 
   cli:

@@ -68,6 +68,13 @@ export default function Networks({ snapshot, onRefresh }: Props) {
     load();
   }, [load]);
 
+  // 守护线程会自动换网、用户也可能在系统托盘里切：当前网络一变就重新扫一次，
+  // 否则列表里的「已连接」标记会一直是挂载时的那一份。
+  const currentSsid = snapshot.connection.ssid;
+  useEffect(() => {
+    load();
+  }, [currentSsid, load]);
+
   const rows: Row[] = useMemo(() => {
     const scoreMap = new Map((rank?.candidates ?? []).map((c) => [c.ssid, c]));
     const list = (scan?.networks ?? []).map((net) => ({ net, scored: scoreMap.get(net.ssid) }));
@@ -80,7 +87,11 @@ export default function Networks({ snapshot, onRefresh }: Props) {
     });
   }, [scan, rank]);
 
+  // 切换前确认一次：会先断开当前连接，正在下载或开会时点错很难受。
+  const [confirmSsid, setConfirmSsid] = useState<string | null>(null);
+
   const doSwitch = async (ssid: string) => {
+    setConfirmSsid(null);
     setSwitching(ssid);
     try {
       await api.switchTo(ssid);
@@ -120,6 +131,21 @@ export default function Networks({ snapshot, onRefresh }: Props) {
             系统拒绝列出附近网络（通常是定位服务被关闭），这里只显示已保存的配置。
             故障转移只会切到已保存的网络，所以自动换网仍然可用。
           </div>
+        </Card>
+      )}
+
+      {confirmSsid && (
+        <Card className="flex flex-wrap items-center gap-3 border-amber-200 px-4 py-3 text-xs text-amber-800 dark:border-amber-500/30 dark:text-amber-200">
+          <div className="flex-1">
+            切换到「{confirmSsid}」会先断开当前连接（
+            {snapshot.connection.ssid || "未连接"}），正在进行的下载或会议会中断。
+          </div>
+          <Button size="sm" variant="danger" onClick={() => void doSwitch(confirmSsid)}>
+            确认切换
+          </Button>
+          <Button size="sm" variant="secondary" onClick={() => setConfirmSsid(null)}>
+            取消
+          </Button>
         </Card>
       )}
 
@@ -211,7 +237,8 @@ export default function Networks({ snapshot, onRefresh }: Props) {
                           size="sm"
                           variant="secondary"
                           loading={switching === net.ssid}
-                          onClick={() => doSwitch(net.ssid)}
+                          disabled={switching !== null && switching !== net.ssid}
+                          onClick={() => setConfirmSsid(net.ssid)}
                         >
                           连接
                         </Button>

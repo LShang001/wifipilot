@@ -268,7 +268,14 @@ pub(crate) fn emit(app: &AppHandle, event: &str, data: serde_json::Value) {
 }
 
 /// 值得弹通知的事件：切换、验证失败、回切退回与错误。
+///
+/// 同一类同样内容的事件 60 秒内只弹一次：无线状态读不出来时守护线程每 10 秒
+/// 就会发一条 error，不限流会变成通知风暴。
 fn notify_for(app: &AppHandle, e: &Event) {
+    const MIN_GAP_MS: i64 = 60_000;
+    static LAST: std::sync::OnceLock<Mutex<std::collections::HashMap<String, i64>>> =
+        std::sync::OnceLock::new();
+
     let title = match e.kind.as_str() {
         "switch" => "正在切换网络",
         "verified" => "网络已恢复",
@@ -278,6 +285,25 @@ fn notify_for(app: &AppHandle, e: &Event) {
         "error" => "WiFiPilot 出错",
         _ => return,
     };
+    let key = format!("{}|{}|{}", e.kind, e.ssid, e.message);
+    let now = chrono::Utc::now().timestamp_millis();
+    {
+        let mut last = LAST
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap();
+        if let Some(prev) = last.get(&key) {
+            if now - *prev < MIN_GAP_MS {
+                return;
+            }
+        }
+        last.insert(key, now);
+        // 只保留最近的一批键，别让长期运行的进程无限长。
+        if last.len() > 128 {
+            let cutoff = now - MIN_GAP_MS;
+            last.retain(|_, at| *at >= cutoff);
+        }
+    }
     let _ = tauri_plugin_notification::NotificationExt::notification(app)
         .builder()
         .title(title)
@@ -285,17 +311,46 @@ fn notify_for(app: &AppHandle, e: &Event) {
         .show();
 }
 
+/// 机器本地的数据目录：`%LocalAppData%\wifipilot-data`。
+///
+/// 不跟配置一起放 `%AppData%`（漫游目录会跨机器同步，机器相关的计数器会互相污染），
+/// 也不能用 `%LocalAppData%\wifipilot`：安装目录就是 `%LocalAppData%\WiFiPilot`，
+/// Windows 路径不分大小写，会撞车（pit-013）。
+fn machine_data_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("wifipilot-data")
+}
+
+/// 把旧位置（`%AppData%\wifipilot\traffic.json`）的统计搬一次到本机目录。
+fn migrate_usage(old: &std::path::Path, new: &std::path::Path) {
+    if new.exists() || !old.exists() {
+        return;
+    }
+    if let Some(dir) = new.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if std::fs::rename(old, new).is_err() {
+        let _ = std::fs::copy(old, new);
+    }
+}
+
 impl Shared {
     /// 构造共享状态并接好事件与守护线程。
     pub fn start(app: AppHandle, cfg_path: PathBuf) -> Result<Arc<Shared>, String> {
-        let cfg = config::File::load(&cfg_path)?;
-        // 流量统计跟配置放在同一个目录。
-        let usage_path = cfg_path
-            .parent()
-            .map(|p| p.join("traffic.json"))
-            .unwrap_or_else(|| PathBuf::from("traffic.json"));
+        let (cfg, recovered) = config::File::load_or_recover(&cfg_path);
+        // 流量统计是机器相关数据，放本机目录；旧位置搬一次。
+        let usage_path = machine_data_dir().join("traffic.json");
+        if let Some(old) = cfg_path.parent().map(|p| p.join("traffic.json")) {
+            migrate_usage(&old, &usage_path);
+        }
         let platform = Platform::new(cfg.clone(), usage_path)?;
-        let log = Arc::new(Logger::new(Some(cfg.log_path()))?);
+        // 日志目录建不出来时降级成丢弃写入，而不是让整个程序起不来。
+        let (log, log_warning) = match Logger::new(Some(cfg.log_path())) {
+            Ok(l) => (Arc::new(l), None),
+            Err(e) => (Arc::new(Logger::new(None)?), Some(format!("日志器不可用（{e}），本次运行不写日志"))),
+        };
 
         let (ev_tx, ev_rx) = mpsc::channel::<Event>();
         let emit_fn: Box<dyn Fn(&Event) + Send> = Box::new(move |e| {
@@ -359,6 +414,13 @@ impl Shared {
                 .map_err(|e| format!("启动事件线程失败：{e}"))?;
         }
 
+        if let Some(note) = recovered {
+            shared.log.write(serde_json::json!({ "kind": "config_error", "message": note }));
+        }
+        if let Some(note) = log_warning {
+            shared.log.write(serde_json::json!({ "kind": "log_error", "message": note }));
+        }
+
         spawn_daemon(shared.clone(), ctl_rx)?;
         Ok(shared)
     }
@@ -374,6 +436,17 @@ impl Shared {
         ctl.set_config(policy);
         let _ = self.ctl_tx.send(Ctl::Reschedule);
         Ok(())
+    }
+
+    /// 现在能不能安全地覆盖安装。
+    ///
+    /// 正在切网、或守护线程正占着策略对象跑 tick 时都算「不安全」：
+    /// 这时候装会打断验证流程，也可能让新一轮探测摸到半装状态。
+    pub fn switch_in_progress(&self) -> bool {
+        match self.ctl.try_lock() {
+            Ok(ctl) => ctl.has_pending(),
+            Err(_) => true,
+        }
     }
 
     pub fn request_tick(&self) {
@@ -439,7 +512,12 @@ impl Shared {
             return;
         };
 
-        let quotas = self.platform.config().traffic_quotas;
+        // 限额只可能被「当前连着的这个网络」触发，所以按真实 SSID 查限额，
+        // 不再拿配置里的写法去查按原始 SSID 记录的用量（大小写不一致时提醒会永不触发）。
+        let (month_limit, day_limit) = {
+            let cfg = self.platform.config();
+            (cfg.quota_gb(ssid), cfg.daily_gb(ssid))
+        };
         let reset_minutes = self.platform.config().daily_reset_minutes();
         let mut usage = self.platform.usage().lock().unwrap();
         usage.set_reset_minutes(reset_minutes);
@@ -447,27 +525,29 @@ impl Shared {
 
         // 限额提醒：过 80% 提醒一次，过 100% 再提醒一次。
         // 月限额每个网络每月各一次，日限额每个网络每天各一次。
-        for q in &quotas {
-            if q.monthly_gb > 0.0 {
-                if let Some(ratio) = usage.quota_ratio(&q.ssid, q.monthly_gb, now_ms) {
+        if let Some(gb) = month_limit {
+            if gb > 0.0 {
+                if let Some(ratio) = usage.quota_ratio(ssid, gb, now_ms) {
                     let level = quota_level(ratio);
-                    if level > 0 && !usage.warned_this_month(&q.ssid, level, now_ms) {
-                        usage.mark_warned(&q.ssid, level, now_ms);
-                        let used = usage.month_usage_effective(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
-                        let others = usage.other_devices(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
-                        let body = quota_body(&q.ssid, "本月", used, others, q.monthly_gb);
+                    if level > 0 && !usage.warned_this_month(ssid, level, now_ms) {
+                        usage.mark_warned(ssid, level, now_ms);
+                        let used = usage.month_usage_effective(ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let others = usage.other_devices(ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let body = quota_body(ssid, "本月", used, others, gb);
                         self.notify_quota(level, &body);
                     }
                 }
             }
-            if q.daily_gb > 0.0 {
-                if let Some(ratio) = usage.day_quota_ratio(&q.ssid, q.daily_gb, now_ms) {
+        }
+        if let Some(gb) = day_limit {
+            if gb > 0.0 {
+                if let Some(ratio) = usage.day_quota_ratio(ssid, gb, now_ms) {
                     let level = quota_level(ratio);
-                    if level > 0 && !usage.warned_today(&q.ssid, level, now_ms) {
-                        usage.mark_warned_today(&q.ssid, level, now_ms);
-                        let used = usage.day_usage_effective(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
-                        let others = usage.day_other_devices(&q.ssid, now_ms) as f64 / 1_000_000_000.0;
-                        let body = quota_body(&q.ssid, "今天", used, others, q.daily_gb);
+                    if level > 0 && !usage.warned_today(ssid, level, now_ms) {
+                        usage.mark_warned_today(ssid, level, now_ms);
+                        let used = usage.day_usage_effective(ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let others = usage.day_other_devices(ssid, now_ms) as f64 / 1_000_000_000.0;
+                        let body = quota_body(ssid, "今天", used, others, gb);
                         self.notify_quota(level, &body);
                     }
                 }
@@ -517,7 +597,7 @@ impl Shared {
         let reset_minutes = cfg.daily_reset_minutes();
 
         // 录过路由器读数但本机还没连过的网络也要列出来，否则界面上看不到刚录入的值。
-        let month = crate::usage::month_key(now_ms);
+        let month = crate::usage::month_key_at(now_ms, reset_minutes);
         let day = crate::usage::day_key_at(now_ms, reset_minutes);
         let mut ssids: Vec<String> = usage.total_by_ssid.keys().cloned().collect();
         for map in [&usage.router, &usage.router_day] {

@@ -28,7 +28,8 @@ function updateSummary(u: UpdateStatus): string {
     : "";
   switch (u.phase) {
     case "idle":
-      return "启动一分半后自动检查，之后每六小时一次";
+      // 上次检查时间能证明线程确实在跑，别让用户猜「它到底查没查」。
+      return checked ? `上次检查 ${checked}；之后每六小时一次` : "启动一分半后自动检查，之后每六小时一次";
     case "checking":
       return "正在向 GitHub 查询…";
     case "up_to_date":
@@ -40,7 +41,13 @@ function updateSummary(u: UpdateStatus): string {
     case "installing":
       return `正在安装 v${u.available_version}，完成后自动重启`;
     case "failed":
+      // 熔断打开时不要再写「三十分钟后重试」：那是错的，恢复要看熔断窗口。
+      if (u.breaker_open) {
+        return `${u.error ?? "未知错误"}；连续失败 ${u.consecutive_failures} 次，24 小时内不再自动尝试`;
+      }
       return `${u.error ?? "未知错误"}；三十分钟后重试`;
+    default:
+      return "状态未知";
   }
 }
 
@@ -56,6 +63,10 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
   const [notifyOk, setNotifyOk] = useState(false);
   const [importText, setImportText] = useState("");
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
+  // 开关与时间窗各自一个 pending：写盘期间禁用按钮，避免连点写乱配置。
+  const [autoUpdatePending, setAutoUpdatePending] = useState(false);
+  const [updateWindow, setUpdateWindow] = useState(snapshot.config.auto_update_window ?? "00:00-00:00");
+  const [updateWindowPending, setUpdateWindowPending] = useState(false);
   const update = snapshot.update;
   // 这几个阶段里别再点按钮，线程正忙着。
   const updateBusy =
@@ -83,10 +94,51 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
 
   /** 自动更新开关落在配置文件里，下次检查时生效。 */
   const toggleAutoUpdate = async (on: boolean) => {
+    setAutoUpdatePending(true);
     try {
       await api.configSave({ ...snapshot.config, auto_update: on });
       setMessage({ tone: "ok", text: on ? "已开启自动更新" : "已关闭自动更新，发现新版本只提示" });
       onRefresh();
+    } catch (e) {
+      setMessage({ tone: "err", text: String(e) });
+    } finally {
+      setAutoUpdatePending(false);
+    }
+  };
+
+  /** 自动安装时间窗：写在配置里，形如 01:00-05:00；00:00-00:00 表示不限。 */
+  const saveUpdateWindow = async () => {
+    const window = updateWindow.trim();
+    if (!/^\d{1,2}:\d{2}-\d{1,2}:\d{2}$/.test(window)) {
+      setMessage({ tone: "err", text: "时间段要写成 HH:MM-HH:MM，例如 01:00-05:00" });
+      return;
+    }
+    setUpdateWindowPending(true);
+    try {
+      await api.configSave({ ...snapshot.config, auto_update_window: window });
+      setMessage({ tone: "ok", text: `自动安装时间窗已设为 ${window}` });
+      onRefresh();
+    } catch (e) {
+      setMessage({ tone: "err", text: String(e) });
+    } finally {
+      setUpdateWindowPending(false);
+    }
+  };
+
+  /** 只查不装：结果由 update 事件推回来，这里只负责把「点不动」的原因说出来。 */
+  const checkUpdate = async () => {
+    try {
+      await api.updateCheck();
+      setMessage({ tone: "ok", text: "已开始检查更新，发现新版本会提示" });
+    } catch (e) {
+      setMessage({ tone: "err", text: String(e) });
+    }
+  };
+
+  const installUpdate = async () => {
+    try {
+      await api.updateInstall();
+      setMessage({ tone: "ok", text: "已开始下载并安装，装完会自动重启" });
     } catch (e) {
       setMessage({ tone: "err", text: String(e) });
     }
@@ -101,7 +153,7 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
         setMessage({ tone: "err", text: "系统没有授予通知权限" });
         return;
       }
-      sendNotification({ title: "WiFiPilot", body: "通知通道正常" });
+      await sendNotification({ title: "WiFiPilot", body: "通知通道正常" });
       setMessage({ tone: "ok", text: "已发送一条测试通知" });
     } catch (e) {
       setMessage({ tone: "err", text: String(e) });
@@ -195,10 +247,27 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
               size="sm"
               variant={snapshot.config.auto_update ? "secondary" : "primary"}
               onClick={() => toggleAutoUpdate(!snapshot.config.auto_update)}
+              disabled={autoUpdatePending}
             >
               <RefreshCw className="size-3.5" />
               {snapshot.config.auto_update ? "已开启" : "开启"}
             </Button>
+          </Field>
+          <Field
+            label="自动安装时间窗"
+            hint="默认 00:00-00:00 不限：发现新版本就下载安装，装完自动重启。想只在不用电脑时装，填 01:00-05:00 之类；窗外只提示一次。切网或验证进行中会自动推迟，连续失败会熔断 24 小时。"
+          >
+            <div className="flex gap-2">
+              <input
+                value={updateWindow}
+                onChange={(e) => setUpdateWindow(e.target.value)}
+                placeholder="00:00-00:00"
+                className="w-28 rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs text-zinc-700 outline-none focus:border-zinc-400 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              />
+              <Button size="sm" variant="secondary" onClick={saveUpdateWindow} disabled={updateWindowPending}>
+                保存
+              </Button>
+            </div>
           </Field>
           <Field
             label={`当前版本 v${update.current_version}`}
@@ -206,12 +275,12 @@ export default function SettingsPage({ snapshot, onRefresh, theme, onTheme }: Pr
           >
             <div className="flex gap-2">
               {update.phase === "available" && (
-                <Button size="sm" variant="primary" onClick={() => api.updateInstall()} disabled={updateBusy}>
+                <Button size="sm" variant="primary" onClick={installUpdate} disabled={updateBusy}>
                   <Download className="size-3.5" />
                   更新到 v{update.available_version}
                 </Button>
               )}
-              <Button size="sm" variant="secondary" onClick={() => api.updateCheck()} disabled={updateBusy}>
+              <Button size="sm" variant="secondary" onClick={checkUpdate} disabled={updateBusy}>
                 <RefreshCw className={`size-3.5 ${update.phase === "checking" ? "animate-spin" : ""}`} />
                 检查更新
               </Button>

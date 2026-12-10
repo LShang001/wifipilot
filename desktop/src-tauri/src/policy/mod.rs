@@ -571,6 +571,9 @@ impl Controller {
         if self.current != cur || !st.radio_on {
             if let Some(previous) = self.stats.get_mut(&normalize(&self.current)) {
                 previous.healthy_since = None;
+                // 必须连「从什么时候开始慢」一起清：否则回到一个曾经慢过的网络时，
+                // 第一个 Degraded 样本就会拿残留的起点立刻触发持续高延迟切换。
+                previous.degraded_since = None;
             }
         }
         self.current = cur.clone();
@@ -963,7 +966,7 @@ impl Controller {
                 s.why = "已排除计费网络".into();
             } else if n.over_quota {
                 s.eligible = false;
-                s.why = "本月流量已超出限额".into();
+                s.why = "流量已超出限额".into();
             }
             if s.eligible {
                 if let Some(stat) = self.stats.get(&normalize(&n.ssid)) {
@@ -1108,7 +1111,8 @@ impl Controller {
             if !max.is_zero() && d >= max {
                 break;
             }
-            d *= 2;
+            // 饱和乘法：退避上限被配成 0 时这行以前可能溢出 panic（守护线程跟着死）。
+            d = d.saturating_mul(2);
             i += 1;
         }
         if !max.is_zero() && d > max {
@@ -1128,7 +1132,9 @@ impl Controller {
             && st.samples.len() >= self.cfg.intermittent_threshold as usize
         {
             let failed = st.samples.iter().filter(|h| **h == Health::Failed).count();
-            if failed >= self.cfg.intermittent_threshold as usize {
+            // 只有当前这次也不健康时才按间歇故障处理：网络刚恢复健康，
+            // 不该因为窗口里还留着几次历史失败就被换走。
+            if failed >= self.cfg.intermittent_threshold as usize && s.health != Health::Healthy {
                 return Trigger::Intermittent;
             }
         }
@@ -1162,6 +1168,14 @@ impl Controller {
         self.suspended = suspended;
         self.emit = emit;
         decision
+    }
+
+    /// 是否有一次切换还在等验证结果。
+    ///
+    /// 自动更新在安装前要问这个：切换中途覆盖安装会打断验证，
+    /// 用户看到的是「正在换网 → 程序突然重启」，比晚几分钟装更糟。
+    pub fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// 当前统计的只读视图。

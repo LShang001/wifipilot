@@ -87,23 +87,27 @@ export default function App() {
     refresh();
   }, [refresh]);
 
-  useStream(({ event, data }) => {
-    if (event === "tick") {
-      // 快照只读内存，不会触发扫描，tick 后整体刷新一次最省事。
-      refresh();
-    } else if (event === "policy_event") {
-      const e = data as PolicyEvent;
-      setSnapshot((prev) => {
-        if (!prev) return prev;
-        const events = [...prev.events, e].slice(-500);
-        return { ...prev, events };
-      });
-    } else if (event === "update") {
-      // 更新线程每变一次状态就推一份完整的 UpdateStatus，直接替换即可。
-      const update = data as UpdateStatus;
-      setSnapshot((prev) => (prev ? { ...prev, update } : prev));
-    }
-  });
+  useStream(
+    ({ event, data }) => {
+      if (event === "tick") {
+        // 快照只读内存，不会触发扫描，tick 后整体刷新一次最省事。
+        refresh();
+      } else if (event === "policy_event") {
+        const e = data as PolicyEvent;
+        setSnapshot((prev) => {
+          if (!prev) return prev;
+          const events = [...prev.events, e].slice(-500);
+          return { ...prev, events };
+        });
+      } else if (event === "update") {
+        // 更新线程每变一次状态就推一份完整的 UpdateStatus，直接替换即可。
+        const update = data as UpdateStatus;
+        setSnapshot((prev) => (prev ? { ...prev, update } : prev));
+      }
+    },
+    // 事件流订阅失败时用它兜底。
+    refresh,
+  );
 
   const health: Health = snapshot?.daemon.last_decision?.sample?.health ?? "unknown";
   const daemon = snapshot?.daemon;

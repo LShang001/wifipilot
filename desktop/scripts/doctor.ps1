@@ -28,8 +28,12 @@ Write-Host "`n[Go 命令行版]" -ForegroundColor Cyan
 function Find-Go {
   $c = Get-Command go -ErrorAction SilentlyContinue
   if ($c) { return $c.Source }
-  $cand = 'D:\gosdk\go\bin\go.exe'
-  if (Test-Path $cand) { return $cand }
+  # 本机专用的绝对路径只作为兜底，优先环境变量 WIFIPILOT_GO_DIR（见 LOCAL_ENV.md）。
+  foreach ($cand in @($env:WIFIPILOT_GO_DIR, 'D:\gosdk\go\bin')) {
+    if (-not $cand) { continue }
+    $exe = if ($cand -like '*go.exe') { $cand } else { Join-Path $cand 'go.exe' }
+    if (Test-Path $exe) { return $exe }
+  }
   return $null
 }
 Check 'go' {
@@ -45,7 +49,10 @@ Check 'Go 版本' {
 Check 'git' { (Get-Command git -ErrorAction SilentlyContinue).Source } $null
 
 Write-Host "`n[Tauri 桌面版]" -ForegroundColor Cyan
-$env:PATH = (Join-Path $env:USERPROFILE '.cargo\bin') + ';C:\Strawberry\c\bin;' + $env:PATH
+# 只在目录真的存在时才追加 PATH；本文件自称只读检查，不改系统与用户环境。
+foreach ($dir in @((Join-Path $env:USERPROFILE '.cargo\bin'), (Join-Path $env:ProgramFiles 'Strawberry\c\bin'), 'C:\Strawberry\c\bin')) {
+  if ((Test-Path $dir) -and ($env:PATH -notlike "*$dir*")) { $env:PATH = $dir + ';' + $env:PATH }
+}
 Check 'node' { (Get-Command node -ErrorAction SilentlyContinue).Source } '装 Node 22+'
 Check 'pnpm' { (Get-Command pnpm -ErrorAction SilentlyContinue).Source } 'npm i -g pnpm 或 winget'
 Check 'rustc' { (& rustc -V) } '按 rustup + rust-toolchain.toml 装 stable-x86_64-pc-windows-gnu'
@@ -55,9 +62,18 @@ Check 'gcc（gnu 链接器）' {
   if ($g) { (& $g.Source --version | Select-Object -First 1) } else { '' }
 } 'gnu 工具链需要 gcc，本机在 C:\Strawberry\c\bin'
 Check 'rust-toolchain 与已装工具链匹配' {
-  $tc = Get-Content (Join-Path $PSScriptRoot '..\rust-toolchain.toml') -Raw
-  if ($tc -match 'channel\s*=\s*"([^"]+)"') { "固定 $($Matches[1])" } else { '未固定（走默认）' }
-} $null
+  $tcPath = Join-Path $PSScriptRoot '..\rust-toolchain.toml'
+  if (-not (Test-Path $tcPath)) { throw "找不到 $tcPath" }
+  $tc = Get-Content $tcPath -Raw
+  if ($tc -notmatch 'channel\s*=\s*"([^"]+)"') { throw 'rust-toolchain.toml 没写 channel' }
+  $want = $Matches[1]
+  $installed = @(& rustup toolchain list 2>&1 | ForEach-Object { ($_ -split '\s+')[0] })
+  # 以前这里两条分支都返回非空字符串，永远 PASS：等于没有这项检查。
+  if (-not ($installed | Where-Object { $_ -eq $want -or $_ -like "$want-*" })) {
+    throw "rust-toolchain.toml 固定 $want，但已装工具链只有：$($installed -join ', ')"
+  }
+  "固定 $want（已装）"
+} 'rustup toolchain install 对应 channel'
 
 Write-Host "`n[运行前置]" -ForegroundColor Cyan
 Check 'WebView2 Runtime' {

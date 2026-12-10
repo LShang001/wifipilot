@@ -41,17 +41,19 @@ pub async fn snapshot(state: S<'_>, upd: U<'_>) -> Result<serde_json::Value, Str
 }
 
 /// 立刻查一次新版本。只查不装，结果走 `update` 事件和快照回来。
+/// 已经有检查或安装在跑时返回 Err，界面据此提示，而不是让按钮点了没反应。
 #[tauri::command]
-pub fn update_check(upd: U) {
-    upd.trigger();
+pub async fn update_check(app: tauri::AppHandle, upd: U<'_>) -> Result<(), String> {
+    let updater = upd.inner().clone();
+    blocking(move || updater.request_check(&app)).await?
 }
 
 /// 现在就更新：查、下载、验签、安装、重启，不等周期也不看自动更新开关。
-/// 真正的安装在阻塞线程里跑，命令立刻返回，进度走 `update` 事件。
+/// 真正的安装在后台线程里跑，命令立刻返回；进度走 `update` 事件。
 #[tauri::command]
-pub fn update_install(app: tauri::AppHandle, upd: U) {
-    let upd = upd.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || upd.install_now(&app));
+pub async fn update_install(app: tauri::AppHandle, upd: U<'_>) -> Result<(), String> {
+    let updater = upd.inner().clone();
+    blocking(move || updater.request_install(&app)).await?
 }
 
 /// 当前连接、射频、一次探测、探测源地址与是否有隧道网卡。
@@ -229,8 +231,11 @@ pub fn probe_settings(state: S) -> serde_json::Value {
 pub async fn traffic_reset(state: S<'_>) -> Result<serde_json::Value, String> {
     let shared = state.inner().clone();
     blocking(move || {
+        let reset = shared.platform.config().daily_reset_minutes();
         let mut usage = shared.platform.usage().lock().unwrap();
         *usage = crate::usage::Usage::default();
+        // 复位后要把日界时刻装回去，否则下一次采样前「今天」会按零点算。
+        usage.set_reset_minutes(reset);
         usage.save(shared.platform.usage_path())?;
         Ok(serde_json::json!({ "reset": true }))
     })
@@ -247,6 +252,12 @@ pub async fn traffic_set_router(state: S<'_>, ssid: String, bytes: u64) -> Resul
         let ssid = ssid.trim().to_string();
         if ssid.is_empty() {
             return Err("网络名不能为空".to_string());
+        }
+        // 上限 1 PB：路由后台不会更大，超了多半是手滑或单位看错；
+        // 也避免离谱读数在后续累加里把 u64 顶到边界。
+        const MAX_BYTES: u64 = 1_000_000_000_000_000;
+        if bytes > MAX_BYTES {
+            return Err(format!("读数 {bytes} 字节超出合理范围（最多 1 PB）"));
         }
         let now = chrono::Utc::now().timestamp_millis();
         let mut usage = shared.platform.usage().lock().unwrap();

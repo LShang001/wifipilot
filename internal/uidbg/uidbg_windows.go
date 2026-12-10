@@ -330,8 +330,10 @@ func enumChildProc(hwnd, lparam uintptr) uintptr {
 	class := classOf(hwnd)
 	checked := false
 	if strings.HasPrefix(strings.ToLower(class), "wifipilot.") {
-		// The custom controls answer a state message instead of BM_GETCHECK.
-		checked = winui.ControlState(hwnd) == 1
+		// 自定义控件用状态消息回答，但同样要带超时：另一个 wifipilot 进程
+		// 卡住时无超时的 SendMessage 会把 uidbg 一起挂死。
+		v, ok := winui.ControlStateTimeout(hwnd, msgTimeoutMS)
+		checked = ok && v == 1
 	} else if strings.EqualFold(class, "Button") {
 		// A button of another process must not stall the enumeration, so
 		// its state is read with a timeout. A button that does not answer

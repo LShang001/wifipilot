@@ -192,3 +192,41 @@ func TestBandFromFrequency(t *testing.T) {
 		}
 	}
 }
+
+func TestParseNetshInterfaces(t *testing.T) {
+	// 中文 Windows 的真实形状：键名中文、SSID 里可以带逗号与汉字。
+	text := "名称                   : WLAN\n描述                   : Intel(R) Wi-Fi 6E AX211 160MHz\n" +
+		"状态                   : 已连接\nSSID                   : 我的网络, 2F\nBSSID                  : aa:bb:cc:dd:ee:ff\n" +
+		"信号                   : 87%\n配置文件               : 我的网络, 2F\n\n" +
+		"名称                   : WLAN 2\n描述                   : 另一块网卡\nSSID                   : other\n信号                   : 40%\n配置文件               : other\n"
+
+	c := parseNetshInterfaces(text, "Intel")
+	if c.SSID != "我的网络, 2F" || c.Signal != 87 || c.Profile != "我的网络, 2F" || !c.Connected {
+		t.Fatalf("matched block is wrong: %+v", c)
+	}
+
+	// 按描述选中第二块，而不是拿输出里最后出现的 SSID。
+	c = parseNetshInterfaces(text, "另一块")
+	if c.SSID != "other" || c.Signal != 40 {
+		t.Fatalf("second block is wrong: %+v", c)
+	}
+
+	// 描述匹配不上时退回第一个真正连着网络的块。
+	c = parseNetshInterfaces(text, "不存在的网卡")
+	if c.SSID != "我的网络, 2F" {
+		t.Fatalf("fallback block is wrong: %+v", c)
+	}
+
+	// 英文输出同样认得。
+	en := "Name                   : Wi-Fi\nDescription            : Intel(R) AX211\nSSID                   : Home\nSignal                 : 92%\nProfile                : Home\n"
+	c = parseNetshInterfaces(en, "Intel")
+	if c.SSID != "Home" || c.Signal != 92 {
+		t.Fatalf("english output is wrong: %+v", c)
+	}
+
+	// 只有断开状态的接口时不能当成已连接。
+	c = parseNetshInterfaces("名称 : WLAN\n描述 : Intel(R) AX211\n状态 : 已断开\n", "Intel")
+	if c.Connected || c.SSID != "" {
+		t.Fatalf("disconnected interface should not be connected: %+v", c)
+	}
+}

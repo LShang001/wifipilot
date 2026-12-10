@@ -69,6 +69,8 @@ $remoteTemp = (ssh $Target 'powershell -NoProfile -Command "$env:TEMP"' 2>$null 
 if ($LASTEXITCODE -ne 0 -or -not $remoteTemp) { Fail '无法读取远端临时目录' }
 $remoteTemp = $remoteTemp.Trim() -replace '\\', '/'
 $remoteSetup = "$remoteTemp/$SetupName"
+# 内插进单引号字符串前先转义单引号，否则路径里的 ' 会把远端脚本截断。
+$remoteSetupQuoted = $remoteSetup.Replace("'", "''")
 if (-not $SkipInstall) {
     Write-Host "[deploy] 上传到 $remoteSetup"
     scp -q $Setup "${Target}:$remoteSetup" 2>&1 | Out-Null
@@ -81,19 +83,27 @@ $autostart = -not $NoAutostart
 $skipInstall = [bool]$SkipInstall
 $remoteScript = @"
 `$ErrorActionPreference = 'Stop'
-`$setup = '$remoteSetup'
+`$setup = '$remoteSetupQuoted'
+`$exe = Join-Path `$env:LOCALAPPDATA 'WiFiPilot\wifipilot-desktop.exe'
 function K([string]`$k, `$v) { '{0}={1}' -f `$k, `$v }
 
 'INSTALL_BEGIN'
 if ('$skipInstall' -eq 'True') {
     K 'INSTALL_EXIT' 'skipped'
 } else {
+    # 传过去的包必须和本地那份逐字节一致：scp 中途断了也可能留下一个截断的文件。
+    K 'SETUP_SHA256' $(if (Test-Path `$setup) { (Get-FileHash `$setup -Algorithm SHA256).Hash } else { '' })
+    # 先停掉正在运行的旧实例：安装器覆盖被占用的 exe 会失败，
+    # 验收时也会数到两个进程。
+    Get-Process -Name 'wifipilot-desktop' -ErrorAction SilentlyContinue |
+        Where-Object { `$_.Path -eq `$exe } |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
     `$p = Start-Process -FilePath `$setup -ArgumentList '/S' -PassThru -Wait
     K 'INSTALL_EXIT' `$p.ExitCode
     if (`$p.ExitCode -ne 0) { exit 1 }
 }
 
-`$exe = Join-Path `$env:LOCALAPPDATA 'WiFiPilot\wifipilot-desktop.exe'
 for (`$i = 0; `$i -lt 60 -and -not (Test-Path `$exe); `$i++) { Start-Sleep -Seconds 1 }
 K 'EXE_EXISTS' (Test-Path `$exe)
 if (Test-Path `$exe) {
@@ -114,7 +124,8 @@ if ('$autostart' -eq 'True' -and (Test-Path `$exe)) {
 K 'AUTOSTART_OK' ((Get-ItemProperty `$runKey -ErrorAction SilentlyContinue).WiFiPilot -eq ('"' + `$exe + '"'))
 
 if ('$launch' -eq 'True' -and (Test-Path `$exe)) {
-    `$task = 'WiFiPilotLaunchOnce'
+    # 任务名带随机后缀：并发部署或上一次中断残留的任务不会互相覆盖。
+    `$task = 'WiFiPilotLaunchOnce-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
     `$method = 'none'
     try {
         `$a = New-ScheduledTaskAction -Execute `$exe
@@ -128,7 +139,10 @@ if ('$launch' -eq 'True' -and (Test-Path `$exe)) {
         K 'LAUNCH_ERROR' (`$_.Exception.Message -replace '[\r\n]+', ' ')
     }
     Start-Sleep -Seconds 10
-    Unregister-ScheduledTask -TaskName `$task -Confirm:`$false -ErrorAction SilentlyContinue
+    # 只有注册成功才注销，且要等任务真的起来之后再注销（删定义可能连带影响正在跑的实例）。
+    if (`$method -eq 'schtask') {
+        Unregister-ScheduledTask -TaskName `$task -Confirm:`$false -ErrorAction SilentlyContinue
+    }
     `$proc = @(Get-Process -Name 'wifipilot-desktop' -ErrorAction SilentlyContinue | Where-Object { `$_.Path -eq `$exe -and `$_.SessionId -gt 0 })
     K 'LAUNCH_METHOD' `$method
     K 'PROC_COUNT' `$proc.Count
@@ -152,9 +166,10 @@ K 'WEBVIEW2' ((Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate
 'INSTALL_END'
 "@
 
-$localScript = Join-Path $env:TEMP 'wifipilot-remote-deploy.ps1'
+$localScript = Join-Path $env:TEMP ("wifipilot-remote-deploy-{0}.ps1" -f [guid]::NewGuid().ToString('N'))
 [IO.File]::WriteAllText($localScript, $remoteScript, [Text.UTF8Encoding]::new($true))
-$remoteScriptPath = "$remoteTemp/wifipilot-remote-deploy.ps1"
+$remoteScriptName = Split-Path $localScript -Leaf
+$remoteScriptPath = "$remoteTemp/$remoteScriptName"
 scp -q $localScript "${Target}:$remoteScriptPath" 2>&1 | Out-Null
 if ($LASTEXITCODE -ne 0) { Fail "上传远端脚本失败" }
 
@@ -179,6 +194,10 @@ if ($remoteExit -ne 0 -or $out -notcontains 'INSTALL_END') { Fail "远端执行�
 if ($fields['EXE_EXISTS'] -ne 'True') { Fail '程序未落地' }
 if (-not $SkipInstall) {
     if ($fields['INSTALL_EXIT'] -ne '0') { Fail "安装器退出码 $($fields['INSTALL_EXIT'])" }
+    # scp 中途断了也可能留下一个截断的文件，装之前必须核对哈希。
+    if ($SetupHash -and $fields['SETUP_SHA256'] -ne $SetupHash) {
+        Fail "远端安装包哈希不一致：本地 $SetupHash，远端 $($fields['SETUP_SHA256'])"
+    }
     if ($fields['UNINSTALL_VERSION'] -ne $expectedVersion) { Fail "目标版本 $expectedVersion，远端版本 $($fields['UNINSTALL_VERSION'])" }
     $actualVersion = $null
     if (-not [version]::TryParse($fields['EXE_VERSION'], [ref]$actualVersion) -or

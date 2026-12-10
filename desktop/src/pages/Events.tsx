@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 
-import { eventKindLabel, triggerLabel, type PolicyEvent, type Snapshot } from "@/lib/api";
+import { eventKindLabel, healthLabel, triggerLabel, type PolicyEvent, type Snapshot } from "@/lib/api";
 import { clockTime, cn } from "@/lib/utils";
 import {
   Badge,
@@ -23,7 +23,10 @@ const filters = [
   { id: "verified", label: "验证通过" },
   { id: "verify", label: "验证失败" },
   { id: "failback", label: "回切" },
+  { id: "revert", label: "回退" },
   { id: "suspend", label: "暂停" },
+  { id: "radio", label: "射频" },
+  { id: "status", label: "状态" },
   { id: "error", label: "错误" },
 ];
 
@@ -135,7 +138,7 @@ export default function Events({ snapshot }: Props) {
                         {clockTime(e.time_ms)}
                       </div>
                       <Badge tone={healthTone[e.health]} className="mt-1">
-                        {e.health}
+                        {healthLabel[e.health]}
                       </Badge>
                     </div>
                   </div>

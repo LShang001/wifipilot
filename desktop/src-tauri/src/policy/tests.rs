@@ -440,10 +440,32 @@ fn cooldown_blocks_soft_trigger() {
 }
 
 #[test]
+fn has_pending_tracks_the_verification_window() {
+    // 自动更新靠它判断「现在能不能安全覆盖安装」：切换中途装会打断验证。
+    let mut cfg = Config::default();
+    cfg.networks = managed(&["A", "B"]);
+    let mut h = new_harness(
+        cfg,
+        state("A", vec![net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true)]),
+    );
+    assert!(!h.c.has_pending(), "刚开始不该有待验证的切换");
+
+    h.set_probe(failed());
+    h.ticks(3);
+    assert!(h.c.has_pending(), "发起切换后应处于待验证状态，自动更新要推迟");
+
+    h.set_probe(healthy());
+    h.tick();
+    assert!(!h.c.has_pending(), "验证通过后应解除，自动更新可以继续");
+}
+
+#[test]
 fn hard_down_ignores_cooldown_but_respects_min_gap() {
     let mut cfg = Config::default();
     cfg.cooldown = Duration::from_secs(300);
-    cfg.min_switch_gap = Duration::from_secs(15);
+    // 把最小间隔设得比冷却更长，才能把「最小间隔」这条分支真正走到：
+    // 原来的 15 秒在上一次切换后 30 秒就过期了，那段断言其实是空断言。
+    cfg.min_switch_gap = Duration::from_secs(60);
     cfg.networks = managed(&["A", "B"]);
     let mut h = new_harness(cfg, state("A", vec![net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true)]));
     h.set_probe(failed());
@@ -452,10 +474,12 @@ fn hard_down_ignores_cooldown_but_respects_min_gap() {
     h.tick();
 
     h.set_probe(failed());
-    let d = h.tick();
-    assert_eq!(d.action, Action::None);
+    let d = h.ticks(3);
+    assert_eq!(d.action, Action::None, "hard_down 也要等最小切换间隔");
+    assert!(d.reason.contains("最小间隔"), "reason={}", d.reason);
 
-    let d = h.ticks(2);
+    h.advance(Duration::from_secs(60));
+    let d = h.tick();
     assert_eq!(d.action, Action::Switch);
     assert_eq!(d.trigger, Trigger::HardDown);
 }

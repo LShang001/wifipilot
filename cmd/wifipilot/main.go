@@ -260,9 +260,10 @@ func (c *common) configPath() string {
 }
 
 func (c *common) load() (config.File, error) {
-	cfg, err := config.Load(c.cfgPath)
-	if err != nil {
-		return cfg, err
+	cfg, warn := config.LoadOrRecover(c.cfgPath)
+	if warn != "" {
+		// 配置坏了不阻塞所有命令：用默认值继续，把告警写到 stderr。
+		fmt.Fprintln(os.Stderr, "wifipilot:", warn)
 	}
 	if err := cfg.Validate(); err != nil {
 		return cfg, fmt.Errorf("configuration is not usable: %w", err)
@@ -1067,12 +1068,31 @@ func cmdWatch(args []string) int {
 func emit(w *cliout.Writer, rec map[string]any) {
 	switch w.Format() {
 	case cliout.FormatText:
-		fmt.Printf("%s %s %s\n", rec["type"], rec["kind"], rec["message"])
+		// 文本模式给人看：事件打「时间 类型 内容」，tick 打「时间 决策 原因」。
+		// 之前的实现固定读 kind/message，tick 记录没有这两个键，会打出 %!s(<nil>)。
+		switch rec["type"] {
+		case "tick":
+			fmt.Printf("%s tick %s %s\n", textField(rec["time"]), textField(rec["action"]), textField(rec["reason"]))
+		default:
+			fmt.Printf("%s %s %s\n", textField(rec["time"]), textField(rec["kind"]), textField(rec["message"]))
+		}
 	case cliout.FormatJSON:
 		_ = w.Data(rec)
 	default:
 		_ = w.Event(rec)
 	}
+}
+
+// textField 把记录里的字段转成可打印文本，缺字段时给 "-" 而不是 nil。
+func textField(v any) string {
+	if v == nil {
+		return "-"
+	}
+	s := fmt.Sprint(v)
+	if s == "" {
+		return "-"
+	}
+	return s
 }
 
 func cmdAutostart(args []string) int {
@@ -2227,6 +2247,16 @@ func cmdCapabilities(args []string) int {
 		Commands:    commands,
 		ExitCodes:   cliout.ExitCodeTable(),
 		ConfigKeys:  keys,
+	}
+	if w.Format() == cliout.FormatText {
+		// 文本模式下 Data 不会输出任何东西：capabilities 是给自己和脚本看的
+		// 机器可读自描述，文本模式就直接把同一份 JSON 打出来，别静默返回空。
+		b, err := json.MarshalIndent(caps, "", "  ")
+		if err != nil {
+			return fail(w, cliout.ExitError, err)
+		}
+		fmt.Println(string(b))
+		return w.ExitCode()
 	}
 	if err := w.Data(caps); err != nil {
 		return fail(w, cliout.ExitError, err)

@@ -87,17 +87,35 @@ func DefaultPath() string {
 	return filepath.Join(dir, "wifipilot", "config.json")
 }
 
-// DefaultLogPath is %LocalAppData%\wifipilot\logs\wifipilot.jsonl.
+// DefaultLogPath is %AppData%\wifipilot\logs\wifipilot.jsonl.
 //
-// The log is machine specific and keeps growing, so it stays in the local
-// cache directory. A roaming directory is synced between machines and must
-// not carry the log of one machine to another.
+// 与桌面版同一位置：两套实现共用配置与日志，用户在一个地方就能看到完整历史。
+// 不能放 %LocalAppData%\wifipilot：桌面版安装目录就是 %LocalAppData%\WiFiPilot，
+// Windows 路径不分大小写，日志会落进程序目录、卸载时被连带删掉（pit-013）。
 func DefaultLogPath() string {
-	dir, err := os.UserCacheDir()
+	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "wifipilot.jsonl"
 	}
 	return filepath.Join(dir, "wifipilot", "logs", "wifipilot.jsonl")
+}
+
+// LoadOrRecover 读配置。文件损坏时把原文件改名留底，用默认配置继续跑，
+// 返回一条可以直接写给用户看的告警。程序起不来比丢一份能找回的配置更糟。
+func LoadOrRecover(path string) (File, string) {
+	f, err := Load(path)
+	if err == nil {
+		return f, ""
+	}
+	if path == "" {
+		path = DefaultPath()
+	}
+	warn := fmt.Sprintf("configuration %s is unreadable (%v); starting from defaults", path, err)
+	backup := fmt.Sprintf("%s.bad-%s", path, time.Now().Format("20060102150405"))
+	if renameErr := os.Rename(path, backup); renameErr == nil {
+		warn += fmt.Sprintf(", previous file kept at %s", backup)
+	}
+	return Default(), warn
 }
 
 // Load reads a configuration file. A missing file yields the defaults.
@@ -194,57 +212,61 @@ func (f File) Policy() policy.Config {
 	}
 }
 
-// legacyLogPath is the log location used by the older versions.
-func legacyLogPath() string {
-	dir, err := os.UserConfigDir()
-	if err != nil {
-		return ""
+// legacyLogPaths lists where older versions kept the log, newest first.
+//
+// 0.3.x 命令行版写在 %LocalAppData%\wifipilot\logs（与桌面版安装目录撞车）；
+// 更早的版本写在 %AppData%\wifipilot\wifipilot.jsonl。
+func legacyLogPaths() []string {
+	var out []string
+	if dir, err := os.UserCacheDir(); err == nil {
+		out = append(out, filepath.Join(dir, "wifipilot", "logs", "wifipilot.jsonl"))
 	}
-	return filepath.Join(dir, "wifipilot", "wifipilot.jsonl")
+	if dir, err := os.UserConfigDir(); err == nil {
+		out = append(out, filepath.Join(dir, "wifipilot", "wifipilot.jsonl"))
+	}
+	return out
 }
 
-// MigrateLegacyLog moves the log written by older versions from the roaming
-// configuration directory to the new local logs directory. It never deletes
-// anything and does nothing when the new file already exists.
+// MigrateLegacyLog moves the log written by older versions to the current
+// location. It never deletes anything and does nothing when the new file
+// already exists.
 //
 // moved reports whether at least one file was moved. A file that cannot be
 // moved does not stop the remaining ones, the failures are returned together.
 func MigrateLegacyLog(newPath string) (moved bool, err error) {
-	old := legacyLogPath()
-	if old == "" {
-		return false, nil
-	}
-	if samePath(old, newPath) {
-		return false, nil
-	}
 	if _, err := os.Stat(newPath); err == nil {
 		return false, nil
 	} else if !os.IsNotExist(err) {
 		return false, err
 	}
-	if _, err := os.Stat(old); err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
-		return false, err
-	}
 	var errs []error
-	for _, suffix := range []string{"", ".1", ".2", ".3"} {
-		src, dst := old+suffix, newPath+suffix
-		if _, err := os.Stat(src); err != nil {
+	for _, old := range legacyLogPaths() {
+		if old == "" || samePath(old, newPath) {
+			continue
+		}
+		if _, err := os.Stat(old); err != nil {
 			if !os.IsNotExist(err) {
-				errs = append(errs, fmt.Errorf("stat %s: %w", src, err))
+				errs = append(errs, fmt.Errorf("stat %s: %w", old, err))
 			}
 			continue
 		}
-		if err := os.Rename(src, dst); err != nil {
-			errs = append(errs, fmt.Errorf("move %s: %w", src, err))
-			continue
+		if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
+			return false, err
 		}
-		moved = true
+		for _, suffix := range []string{"", ".1", ".2", ".3"} {
+			src, dst := old+suffix, newPath+suffix
+			if _, err := os.Stat(src); err != nil {
+				if !os.IsNotExist(err) {
+					errs = append(errs, fmt.Errorf("stat %s: %w", src, err))
+				}
+				continue
+			}
+			if err := os.Rename(src, dst); err != nil {
+				errs = append(errs, fmt.Errorf("move %s: %w", src, err))
+				continue
+			}
+			moved = true
+		}
 	}
 	return moved, errors.Join(errs...)
 }

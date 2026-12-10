@@ -336,7 +336,9 @@ func TestCooldownBlocksSoftTrigger(t *testing.T) {
 func TestHardDownIgnoresCooldownButRespectsMinGap(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.Cooldown = 300 * time.Second
-	cfg.MinSwitchGap = 15 * time.Second
+	// 把最小间隔设得比冷却更长，才能把「最小间隔」这条分支真正走到：
+	// 原来的 15 秒在上一次切换后 30 秒就过期了，那段断言其实是空断言。
+	cfg.MinSwitchGap = 60 * time.Second
 	cfg.Networks = managed("A", "B")
 	h := newHarness(cfg, State{RadioOn: true, Current: "A", Networks: []Network{
 		net("A", 90, Band5, true), net("B", 80, Band5, true),
@@ -344,14 +346,15 @@ func TestHardDownIgnoresCooldownButRespectsMinGap(t *testing.T) {
 	h.probe.current = failed()
 	h.ticks(cfg.HardFailThreshold) // switch to B
 	h.probe.current = healthy()
-	h.tick() // verified
+	h.tick() // verified, last switch is now
 
 	h.probe.current = failed()
-	d := h.tick() // first failure: still inside min gap
-	if d.Action != ActionNone {
-		t.Fatalf("min switch gap must block, got %v (%s)", d.Action, d.Reason)
+	d := h.ticks(cfg.HardFailThreshold) // hard down, but inside the minimum gap
+	if d.Action != ActionNone || !strings.Contains(d.Reason, "minimum switch gap") {
+		t.Fatalf("hard down must wait for the minimum switch gap, got %v (%s)", d.Action, d.Reason)
 	}
-	d = h.ticks(cfg.HardFailThreshold - 1)
+	h.clock.advance(cfg.MinSwitchGap) // the gap has now elapsed
+	d = h.tick()
 	if d.Action != ActionSwitch || d.Trigger != TriggerHardDown {
 		t.Fatalf("hard down must override cooldown, got %v %q (%s)", d.Action, d.Trigger, d.Reason)
 	}

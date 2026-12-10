@@ -173,6 +173,13 @@ func ControlState(hwnd uintptr) int {
 	return int(SendMessage(hwnd, StateMessage, 0, 0))
 }
 
+// ControlStateTimeout is the cross-process safe variant: it never blocks longer
+// than ms, so a hung window cannot wedge a debugger or an inspector.
+func ControlStateTimeout(hwnd uintptr, ms uint32) (int, bool) {
+	r, ok := SendMessageTimeout(hwnd, StateMessage, 0, 0, ms)
+	return int(r), ok
+}
+
 func (c *ctrl) canvasFor(r Rect) *Canvas {
 	w, h := int(r.Width()), int(r.Height())
 	if c.canvas != nil && c.cw == w && c.ch == h {
@@ -180,6 +187,11 @@ func (c *ctrl) canvasFor(r Rect) *Canvas {
 	}
 	if c.canvas != nil {
 		c.canvas.Free()
+		// 必须一并清掉尺寸与指针：只 Free 不清缓存的话，下一次同尺寸调用会命中
+		// 缓存并返回一块已经释放的画布（use-after-free）。
+		c.canvas = nil
+		c.cw = 0
+		c.ch = 0
 	}
 	cv, ok := NewCanvas(w, h)
 	if !ok {

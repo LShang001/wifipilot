@@ -28,14 +28,22 @@ func TestParseNetworks(t *testing.T) {
 		}
 	}
 
-	if _, err := parseNetworks("Home, x"); err == nil {
-		t.Error("a non numeric priority must be rejected")
+	// SSID 本身可以带逗号：从右往左认「true/false」和非负整数，
+	// 认不出就整段都算 SSID。
+	if got, err := parseNetworks("Home, 2F"); err != nil || got[0].SSID != "Home, 2F" {
+		t.Errorf("a comma inside the name = %+v, %v; want SSID \"Home, 2F\"", got, err)
+	}
+	if got, err := parseNetworks("Home, 2F, 5, false"); err != nil ||
+		got[0].SSID != "Home, 2F" || got[0].Priority != 5 || got[0].Enabled {
+		t.Errorf("name with a comma plus explicit fields = %+v, %v", got, err)
+	}
+	// 右边两段认不出来时按名字处理，而不是报错：手写一行带逗号的名字
+	// 以前会直接无法保存，比把字段算进名字更糟。
+	if got, err := parseNetworks("Home, x"); err != nil || got[0].SSID != "Home, x" {
+		t.Errorf("unknown trailing field should be part of the name, got %+v, %v", got, err)
 	}
 	if _, err := parseNetworks("Home, -1"); err == nil {
 		t.Error("a negative priority must be rejected")
-	}
-	if _, err := parseNetworks("Home, 0, maybe"); err == nil {
-		t.Error("a bad enabled flag must be rejected")
 	}
 	if _, err := parseNetworks(", 1"); err == nil {
 		t.Error("a line without a name must be rejected")
@@ -79,6 +87,16 @@ func TestFormatRoundTrips(t *testing.T) {
 	}
 	if len(back) != len(nets) || back[1] != nets[1] {
 		t.Errorf("networks round trip = %+v; want %+v", back, nets)
+	}
+
+	// 名字带逗号时也要能原样往返：界面上保存过的行一定带完整的两个字段。
+	withComma := []policy.NetworkPolicy{{SSID: "Home, 2F", Priority: 7, Enabled: false}}
+	backComma, err := parseNetworks(formatNetworks(withComma))
+	if err != nil {
+		t.Fatalf("parseNetworks(formatNetworks) with a comma: %v", err)
+	}
+	if len(backComma) != 1 || backComma[0] != withComma[0] {
+		t.Errorf("comma name round trip = %+v; want %+v", backComma, withComma)
 	}
 
 	eps := []probe.Endpoint{{URL: "http://a/204", Status: 204}, {URL: "http://b", Status: 200, Body: "ok"}}

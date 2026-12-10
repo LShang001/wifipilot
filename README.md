@@ -45,7 +45,7 @@ Windows 上的 WiFi 断网自救工具：当前网络连不上外网时，自动
 
 随身 WiFi 和流量卡都有月限额或日限额，超了会限速或断网。wifipilot 读无线网卡的 64 位字节计数器（`GetIfTable2`），每次评估采一次并与上次相减，把增量记到当前关联的网络名下。
 
-- 按网络、按日、按月分别累计，落盘到 `%AppData%\wifipilot\traffic.json`。
+- 按网络、按日、按月分别累计，落盘到 `%LocalAppData%\wifipilot-data\traffic.json`。
 - 第一次采样只记基线，不把开机以来的历史算进某个网络。
 - 换网后这段时间的流量记到新网络上；网卡重置或系统重启导致计数归零时，当前读数整体算作增量。
 - 可以给每个网络设月限额和日限额（GB，写 0 表示不限）。达到 80% 与 100% 各提醒一次，月或日任一超额的网络不会被自动选为候选。当前已连接的网络超额时继续值守并发出提醒，是否主动断开由用户决定。
@@ -83,6 +83,8 @@ autostart     当前用户的开机自启
 ui            调试界面：枚举窗口与控件、截图、导出图标
 capabilities  本 CLI 的机器可读自描述
 mcp           以 stdio 提供 Model Context Protocol 服务
+version       打印版本号
+help          打印用法
 ```
 
 `scan`、`status`、`probe`、`rank`、`history`、`once`（不带 `--apply`）都是只读的。
@@ -153,14 +155,16 @@ gnu 产物动态依赖 `WebView2Loader.dll`（cargo 会复制到 `target\release
 发版本的步骤：
 
 1. 把 `desktop/src-tauri/tauri.conf.json`、`desktop/src-tauri/Cargo.toml`、`desktop/package.json` 三处的 `version` 改成新版本。命令行版的版本号不用手改，工作流把 tag 写进二进制，构建后立刻核对 `wifipilot version` 与 tag 一致。
-2. 提交，打 tag：`git tag v0.3.1 && git push origin main v0.3.1`。tag 和 `tauri.conf.json` 的版本对不上会直接失败。
+2. 提交，打 tag：`git tag vX.Y.Z && git push origin main vX.Y.Z`。tag 和 `tauri.conf.json` 的版本对不上会直接失败。
 3. 到仓库的 Actions 页看运行，完了在 Releases 页检查产物，没问题再 Publish。
 
 签名密钥不在仓库里。买了证书后在仓库 Settings → Secrets and variables → Actions 里加三个 Secret：`WIFIPILOT_SIGN_PFX_BASE64`（PFX 文件的 base64）、`WIFIPILOT_SIGN_PFX_PASSWORD`、`WIFIPILOT_SIGN_THUMBPRINT`（指纹）。PFX 转 base64：`[Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))`。下一次打 tag 就会自动导入证书并签名；三个都没设就不签。
 
 ### 自动更新
 
-桌面版自己会升级。启动一分半后查一次，之后每六小时查一次，地址是本仓库 Release 的 `latest.json`。有新版本就下载安装包、验签、覆盖安装，装完自动重启，期间值守不断（重启前会把流量统计落盘）。关掉自动更新后只弹一条通知，到「设置 → 软件更新」里点「更新到 vX.Y.Z」才装。
+桌面版自己会升级。启动一分半后查一次，之后每六小时查一次，地址是本仓库 Release 的 `latest.json`。发现新版本默认就下载安装包、验签、覆盖安装并自动重启，装完接着值守（重启前会把流量统计落盘）。为不打断使用，正在切网或等验证结果时会推迟十分钟再装；连续失败 3 次后熔断，24 小时内不再自动尝试。想只在不用电脑时装，把 `auto_update_window` 设成 `01:00-05:00` 之类（默认 `00:00-00:00` 表示不限），窗外只提示一次。关掉自动更新后只弹一条通知，到「设置 → 软件更新」里点「更新到 vX.Y.Z」才装；「检查更新」只查不装。
+
+注意：Release 默认出的是草稿，草稿不会被 `releases/latest` 命中，**在 GitHub 上点过 Publish 之后**自动更新才拉得到新版。
 
 安装包用 tauri 的 minisign 密钥签，公钥编在 `desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey` 里，没有签名或签名不对的包一律不装。私钥和密码放在仓库的两个 Secret：`TAURI_SIGNING_PRIVATE_KEY`（私钥文件内容）和 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`。这两个 Secret 是必需的，没有它们打包直接失败，不会产出一个装不上更新的安装包。私钥丢了就再也发不出旧版能接受的更新，只能换密钥并让所有人手动重装，务必另行备份。
 
@@ -168,22 +172,22 @@ Publish 草稿 Release 之前，`releases/latest/download/latest.json` 拿不到
 
 ## 配置与日志
 
-- 配置：`%AppData%\wifipilot\config.json`，缺失时用内置默认值，首次运行不会自动生成；只有显式保存才会写出。
-- 流量统计：`%AppData%\wifipilot\traffic.json`，每日明细留 60 天，每月汇总留 12 个月，路由器读数随对应周期一起清理。
-- 日志：桌面版 `%AppData%\wifipilot\logs\wifipilot.jsonl`，命令行版 `%LocalAppData%\wifipilot\logs\wifipilot.jsonl`，都是 JSON Lines，5 MB 轮转，保留 `.1`~`.3`。桌面版从 0.3.2 起把日志从 LocalAppData 挪到 AppData：安装目录本身就是 `%LocalAppData%\WiFiPilot`，路径不分大小写，日志原先落进了程序目录。老版本留下的日志会在首次启动时自动搬过去。
+- 配置：`%AppData%\wifipilot\config.json`，缺失时用内置默认值，首次运行不会自动生成；只有显式保存才会写出。文件损坏时改名留底为 `config.json.bad-<时间戳>`，程序按默认值继续跑。
+- 流量统计：`%LocalAppData%\wifipilot-data\traffic.json`，每日明细留 60 天，每月汇总留 12 个月，路由器读数随对应周期一起清理。放在本机目录而不是漫游的 `%AppData%`：机器相关的计数器不该跟着域漫游配置跨机器同步；也不能用 `%LocalAppData%\wifipilot`，那是安装目录。老位置的 `traffic.json` 会在首次启动时搬一次。
+- 日志：两套实现都是 `%AppData%\wifipilot\logs\wifipilot.jsonl`，JSON Lines，5 MB 轮转，保留 `.1`~`.3`。命令行版早期写在 `%LocalAppData%\wifipilot\logs`（与桌面版安装目录撞车），桌面版 0.3.2 起从 LocalAppData 挪到 AppData；两处的历史日志都会在首次启动时自动搬过去。
 - 写配置是原子的（临时文件加重命名），中途崩溃不会留下半截 JSON。
 - 改配置后托盘会重载，只有无线网卡匹配需要重启。
 
 ## 信任面
 
 - 不做遥测，不上传任何数据。
-- 自动更新只从本仓库 Release 拉带签名的安装包，公钥编在程序里，验不过不装；可以在设置里关掉。
+- 自动更新只从本仓库 Release 拉带签名的安装包，公钥编在程序里，验不过不装；正在切网时推迟安装，连续失败会熔断；可以在设置里关掉，也可以限定自动安装的时间段。
 - 不读取、不传输 WiFi 密码；切换用的是系统已保存的配置。
 - 设置窗口不监听任何端口；MCP 服务只在 stdio 上说话。
 
 ## 已知限制
 
-- 真实切换只在真机上跑通了「断网后自动切换」这一条路径：2026-12-06 本机断网时自动切到 MF650-5G，13 秒内验证联网，前后两次都成功。回切、流量超限切换等场景还没有真机记录。策略内核、探测、配置与界面都有测试或截图验证，但 wlanapi 的实际关联行为只在真机上跑得出来。
+- 真实切换只在真机上跑通了「断网后自动切换」这一条路径：2026-12-06 本机断网时自动切到一个备用 5G 网络，13 秒内验证联网，前后两次都成功。回切、流量超限切换等场景还没有真机记录。策略内核、探测、配置与界面都有测试或截图验证，但 wlanapi 的实际关联行为只在真机上跑得出来。
 - 可执行文件没有代码签名，Windows SmartScreen 会提示未知发布者。
 - WLAN 结构体布局按实测偏移解析并带合理性校验；校验不过时退回 `netsh` 或已保存配置列表。
 - 需要登录认证的网络（captive portal）会被判为没网并触发切换，但不会替你登录。

@@ -143,15 +143,37 @@ func Disable() error {
 }
 
 // quoteArg wraps one command line argument in quotes when it contains spaces,
-// tabs or quotes, escaping embedded quotes the Windows way.
+// tabs or quotes, escaping the way CommandLineToArgvW parses them.
+//
+// 两条容易漏的规则：引号前面的反斜杠要成对加倍（`\` 本身不转义，`\"` 才是转义引号），
+// 结尾的反斜杠也要加倍，否则收尾引号会被它转义掉、把路径后面的参数一起吞进去。
 func quoteArg(s string) string {
 	q := string(rune(34))  // double quote
 	bs := string(rune(92)) // backslash
 	if s == "" {
 		return q + q
 	}
-	if !strings.ContainsAny(s, " \t"+q) {
+	if !strings.ContainsAny(s, " \t"+q) && !strings.HasSuffix(s, bs) {
 		return s
 	}
-	return q + strings.ReplaceAll(s, q, bs+q) + q
+	var b strings.Builder
+	b.WriteString(q)
+	slashes := 0
+	for _, r := range s {
+		switch r {
+		case rune(92):
+			slashes++
+		case rune(34):
+			b.WriteString(strings.Repeat(bs, slashes*2+1))
+			b.WriteString(q)
+			slashes = 0
+		default:
+			b.WriteString(strings.Repeat(bs, slashes))
+			slashes = 0
+			b.WriteRune(r)
+		}
+	}
+	b.WriteString(strings.Repeat(bs, slashes*2))
+	b.WriteString(q)
+	return b.String()
 }

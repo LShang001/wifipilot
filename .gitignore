@@ -13,3 +13,12 @@
 
 # 本机构建缓存（Go 的 GOPATH/GOCACHE、pnpm store），不进版本控制
 /.cache/
+
+# 签名私钥与证书：任何情况下都不要进仓库
+*.key
+*.pfx
+*.p12
+.env
+
+# 打包输出
+/out/

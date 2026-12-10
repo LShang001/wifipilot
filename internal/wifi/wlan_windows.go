@@ -663,30 +663,88 @@ func (w *Windows) Current() (Connection, error) {
 }
 
 func (w *Windows) currentViaNetsh() (Connection, error) {
-	out, err := exec.Command("netsh", "wlan", "show", "interfaces").Output()
+	// 直接起 netsh 有两个坑：中文系统上输出是 OEM 代码页（GBK），按 UTF-8 读会把
+	// 中文 SSID 变成乱码；发布进程没有控制台，起子进程会闪黑框。
+	cmd := exec.Command("cmd", "/c", "chcp 65001>nul && netsh wlan show interfaces")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	out, err := cmd.Output()
 	if err != nil {
 		return Connection{}, fmt.Errorf("WlanQueryInterface and the netsh fallback both failed: %w", err)
 	}
-	var c Connection
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		key, val, ok := strings.Cut(line, ":")
+	return parseNetshInterfaces(string(out), w.InterfaceMatch), nil
+}
+
+// netshBlock 是一块「接口」输出。
+type netshBlock struct {
+	desc    string
+	ssid    string
+	profile string
+	signal  int
+}
+
+// parseNetshInterfaces 解析 `netsh wlan show interfaces`。
+//
+// 中文系统的键名是「名称 / 描述 / 信号 / 配置文件」，英文系统是 Name / Description /
+// Signal / Profile，两套都认；多网卡时优先选描述匹配 want 的那块，
+// 而不是拿输出里最后出现的 SSID。
+func parseNetshInterfaces(text, want string) Connection {
+	var blocks []netshBlock
+	var cur netshBlock
+	started := false
+	for _, line := range strings.Split(text, "\n") {
+		key, val, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
 			continue
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
 		val = strings.TrimSpace(val)
+		isName := key == "name" || key == "名称"
+		if isName && started {
+			blocks = append(blocks, cur)
+			cur = netshBlock{}
+		}
+		if isName {
+			started = true
+		}
 		switch key {
+		case "description", "描述":
+			cur.desc = val
 		case "ssid":
-			c.SSID = val
-			c.Connected = val != ""
-		case "signal":
-			c.Signal = parsePercent(val)
-		case "profile":
-			c.Profile = val
+			cur.ssid = val
+		case "signal", "信号":
+			cur.signal = parsePercent(val)
+		case "profile", "配置文件":
+			cur.profile = val
 		}
 	}
-	return c, nil
+	if started {
+		blocks = append(blocks, cur)
+	}
+
+	pick := -1
+	want = strings.ToLower(want)
+	for i, b := range blocks {
+		if want != "" && strings.Contains(strings.ToLower(b.desc), want) {
+			pick = i
+			break
+		}
+	}
+	if pick < 0 {
+		for i, b := range blocks {
+			if b.ssid != "" {
+				pick = i
+				break
+			}
+		}
+	}
+	if pick < 0 && len(blocks) > 0 {
+		pick = 0
+	}
+	if pick < 0 {
+		return Connection{}
+	}
+	b := blocks[pick]
+	return Connection{Connected: b.ssid != "", SSID: b.ssid, Signal: b.signal, Profile: b.profile}
 }
 
 func parsePercent(s string) int {

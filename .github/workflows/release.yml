@@ -23,6 +23,11 @@ on:
   push:
     tags: ['v*']
 
+# 同一 tag 不并发发布；一次跑完再出下一个，避免两个作业抢同一个草稿 Release。
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     name: 构建并发布
@@ -32,12 +37,8 @@ jobs:
     env:
       # 同 ci.yml：runner 有完整 MSVC，不用本机的 gnu 工具链。
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
-      WIFIPILOT_SIGN_PFX_BASE64: ${{ secrets.WIFIPILOT_SIGN_PFX_BASE64 }}
-      WIFIPILOT_SIGN_PFX_PASSWORD: ${{ secrets.WIFIPILOT_SIGN_PFX_PASSWORD }}
-      WIFIPILOT_SIGN_THUMBPRINT: ${{ secrets.WIFIPILOT_SIGN_THUMBPRINT }}
-      WIFIPILOT_SIGN_TIMESTAMP_URL: ${{ secrets.WIFIPILOT_SIGN_TIMESTAMP_URL }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # 只暴露「有没有配证书」这个布尔值，真正的 Secret 留到需要的那一步。
+      HAS_SIGN_PFX: ${{ secrets.WIFIPILOT_SIGN_PFX_BASE64 != '' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -100,9 +101,15 @@ jobs:
           Get-Item out\*.exe | Select-Object Name, Length
 
       # 设了 PFX 才导入；指纹和 PFX 对不上直接失败，别签出一个错的。
+      # 证书相关的 Secret 只在这一步可见，不给整个作业。
       - name: 导入签名证书
-        if: ${{ env.WIFIPILOT_SIGN_PFX_BASE64 != '' }}
+        if: ${{ env.HAS_SIGN_PFX == 'true' }}
         shell: pwsh
+        env:
+          WIFIPILOT_SIGN_PFX_BASE64: ${{ secrets.WIFIPILOT_SIGN_PFX_BASE64 }}
+          WIFIPILOT_SIGN_PFX_PASSWORD: ${{ secrets.WIFIPILOT_SIGN_PFX_PASSWORD }}
+          WIFIPILOT_SIGN_THUMBPRINT: ${{ secrets.WIFIPILOT_SIGN_THUMBPRINT }}
+          WIFIPILOT_SIGN_TIMESTAMP_URL: ${{ secrets.WIFIPILOT_SIGN_TIMESTAMP_URL }}
         run: |
           $pfx = Join-Path $env:RUNNER_TEMP 'wifipilot-sign.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WIFIPILOT_SIGN_PFX_BASE64))
@@ -145,4 +152,18 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${{ github.ref_name }}" "out/wifipilot-cli-${{ github.ref_name }}-windows-amd64.exe"
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $cli = "out/wifipilot-cli-$tag-windows-amd64.exe"
+          # --clobber：重跑同一个 tag 时覆盖同名产物，而不是因为已存在而失败。
+          gh release upload $tag $cli --clobber
+          # 传完再回读清单核对：tauri-action 生成的安装包、签名与 latest.json
+          # 少一个都意味着自动更新拉不到，直接失败而不是「发布成功但用不了」。
+          $assets = gh release view $tag --json assets -q '.assets[].name'
+          $need = @('latest.json', (Split-Path $cli -Leaf))
+          foreach ($n in $need) {
+            if ($assets -notcontains $n) { throw "Release 里缺少 $n，当前有：$($assets -join ', ')" }
+          }
+          if (-not ($assets | Where-Object { $_ -like '*x64-setup.exe' })) { throw "Release 里缺少安装包 x64-setup.exe" }
+          if (-not ($assets | Where-Object { $_ -like '*x64-setup.exe.sig' })) { throw "Release 里缺少安装包签名 .sig" }
+          Write-Host "Release $tag 产物齐全：$($assets -join ', ')"

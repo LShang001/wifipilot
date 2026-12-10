@@ -52,7 +52,11 @@ pub struct Usage {
     /// 每日每个网络的用量，键是「YYYY-MM-DD|网络名」。
     #[serde(default)]
     pub day_by_ssid: HashMap<String, u64>,
-    #[serde(default)]
+    /// 上一次采样的原始读数，用来算增量。
+    ///
+    /// 只在一个进程里有效，不落盘：网卡计数器是「开机以来」的，跨进程重启后
+    /// 旧的基线既不知道中间用过哪个网络，也可能已经因为系统重启而回绕。
+    #[serde(skip)]
     pub last: Option<LastSample>,
     /// 已经提醒过的额度档位，避免每次评估都弹一遍。
     #[serde(default)]
@@ -86,17 +90,29 @@ pub fn day_key_at(ms: i64, reset_minutes: u32) -> String {
 }
 
 pub fn month_key(ms: i64) -> String {
-    local_date(ms)
+    month_key_at(ms, 0)
+}
+
+/// 按日界平移后的「哪个月」：与 day_key_at 用同一个平移量，
+/// 这样「本月」和按日汇总在月初凌晨（日界不是零点时）不会各算各的。
+pub fn month_key_at(ms: i64, reset_minutes: u32) -> String {
+    let shifted = ms - (reset_minutes.min(24 * 60) as i64) * 60_000;
+    local_date(shifted)
         .map(|d| d.format("%Y-%m").to_string())
         .unwrap_or_default()
 }
 
-fn router_key(ssid: &str, ms: i64) -> String {
-    format!("{}|{}", month_key(ms), ssid)
+fn router_key(ssid: &str, ms: i64, reset_minutes: u32) -> String {
+    format!("{}|{}", month_key_at(ms, reset_minutes), ssid)
 }
 
 fn router_day_key(ssid: &str, ms: i64, reset_minutes: u32) -> String {
     format!("{}|{}", day_key_at(ms, reset_minutes), ssid)
+}
+
+/// 文件名里的时间戳（到纳秒），用于给坏文件留底。
+fn now_stamp() -> String {
+    chrono::Local::now().format("%Y%m%d%H%M%S%f").to_string()
 }
 
 /// 只保留最近 keep 天的条目。键形如「日期|网络名」，按日期段判断新旧。
@@ -119,9 +135,17 @@ fn retain_recent_days<V>(map: &mut HashMap<String, V>, keep: usize) {
 }
 
 impl Usage {
+    /// 读用量文件。文件坏了不静默清空：先改名留底，再从空账开始，用户还能找回原文件。
     pub fn load(path: &Path) -> Usage {
         match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(usage) => usage,
+                Err(_) => {
+                    let backup = path.with_extension(format!("json.bad-{}", now_stamp()));
+                    let _ = fs::rename(path, &backup);
+                    Usage::default()
+                }
+            },
             Err(_) => Usage::default(),
         }
     }
@@ -176,7 +200,7 @@ impl Usage {
             *self.total_by_ssid.entry(ssid.to_string()).or_insert(0) += delta;
             *self
                 .month_by_ssid
-                .entry(format!("{}|{}", month_key(now_ms), ssid))
+                .entry(format!("{}|{}", month_key_at(now_ms, self.reset_minutes), ssid))
                 .or_insert(0) += delta;
             *self.days.entry(day.clone()).or_insert(0) += delta;
             *self.day_by_ssid.entry(format!("{day}|{ssid}")).or_insert(0) += delta;
@@ -186,27 +210,27 @@ impl Usage {
 
     /// 某个网络本月的用量（只算本机这张网卡）。
     pub fn month_usage(&self, ssid: &str, now_ms: i64) -> u64 {
-        let key = format!("{}|{}", month_key(now_ms), ssid);
+        let key = format!("{}|{}", month_key_at(now_ms, self.reset_minutes), ssid);
         self.month_by_ssid.get(&key).copied().unwrap_or(0)
     }
 
     /// 某个网络本月的路由器读数。
     pub fn router_reading(&self, ssid: &str, now_ms: i64) -> Option<&RouterReading> {
-        self.router.get(&router_key(ssid, now_ms))
+        self.router.get(&router_key(ssid, now_ms, self.reset_minutes))
     }
 
     /// 录入路由器口径的本月读数，同时记下此刻本机已累计多少。
     pub fn set_router(&mut self, ssid: &str, bytes: u64, now_ms: i64) {
         let local_at_set = self.month_usage(ssid, now_ms);
         self.router.insert(
-            router_key(ssid, now_ms),
+            router_key(ssid, now_ms, self.reset_minutes),
             RouterReading { bytes, local_at_set, set_at_ms: now_ms },
         );
     }
 
     /// 清掉某个网络本月的路由器读数，返回原来有没有。
     pub fn clear_router(&mut self, ssid: &str, now_ms: i64) -> bool {
-        self.router.remove(&router_key(ssid, now_ms)).is_some()
+        self.router.remove(&router_key(ssid, now_ms, self.reset_minutes)).is_some()
     }
 
     /// 某个网络本月的有效用量：路由器读数加上本机从录入时刻起的新增量。
@@ -214,7 +238,8 @@ impl Usage {
     pub fn month_usage_effective(&self, ssid: &str, now_ms: i64) -> u64 {
         let local = self.month_usage(ssid, now_ms);
         match self.router_reading(ssid, now_ms) {
-            Some(r) => (r.bytes + local.saturating_sub(r.local_at_set)).max(local),
+            // 用饱和加法：路由器读数是没有上限的用户输入，回绕会让超额判定失效。
+            Some(r) => r.bytes.saturating_add(local.saturating_sub(r.local_at_set)).max(local),
             None => local,
         }
     }
@@ -261,7 +286,7 @@ impl Usage {
     pub fn day_usage_effective(&self, ssid: &str, now_ms: i64) -> u64 {
         let local = self.day_usage(ssid, now_ms);
         match self.router_day_reading(ssid, now_ms) {
-            Some(r) => (r.bytes + local.saturating_sub(r.local_at_set)).max(local),
+            Some(r) => r.bytes.saturating_add(local.saturating_sub(r.local_at_set)).max(local),
             None => local,
         }
     }
@@ -299,7 +324,7 @@ impl Usage {
 
     /// 本月所有网络的总用量。
     pub fn month_total(&self, now_ms: i64) -> u64 {
-        let prefix = month_key(now_ms);
+        let prefix = month_key_at(now_ms, self.reset_minutes);
         self.month_by_ssid
             .iter()
             .filter(|(k, _)| k.starts_with(&format!("{prefix}|")))
@@ -319,12 +344,12 @@ impl Usage {
 
     /// 这个月这个档位提醒过了没有。档位用百分比整数表示（80、100）。
     pub fn warned_this_month(&self, ssid: &str, level: u32, now_ms: i64) -> bool {
-        let key = format!("{}|{}|{}", month_key(now_ms), ssid, level);
+        let key = format!("{}|{}|{}", month_key_at(now_ms, self.reset_minutes), ssid, level);
         self.warned.contains_key(&key)
     }
 
     pub fn mark_warned(&mut self, ssid: &str, level: u32, now_ms: i64) {
-        let key = format!("{}|{}|{}", month_key(now_ms), ssid, level);
+        let key = format!("{}|{}|{}", month_key_at(now_ms, self.reset_minutes), ssid, level);
         self.warned.insert(key, String::new());
     }
 
@@ -562,8 +587,43 @@ mod tests {
 
         let back = Usage::load(&path);
         assert_eq!(back.total_by_ssid["Home"], 1_801);
-        assert!(back.last.is_some());
+        // 采样基线不落盘：跨进程重启后旧的基线可能属于别的网络，也可能已经回绕。
+        assert!(back.last.is_none());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn restarted_process_records_a_new_baseline() {
+        // 模拟「进程退出后用户换了网络用了流量，再重新启动」：
+        // 重启后的第一次采样只能记基线，不能把这段时间的流量算到当前网络。
+        let mut u = Usage::default();
+        u.update(base_ms(), "Home", counters(1_000, 1_000));
+        u.update(base_ms() + 1_000, "Home", counters(2_000, 2_000));
+        assert!(u.last.is_some());
+
+        let mut restarted = Usage::default();
+        let delta = restarted.update_for_adapter(base_ms() + 600_000, "Office", "test-guid", counters(9_000, 9_000));
+        assert_eq!(delta, 0, "重启后第一次采样必须是基线，不能算增量");
+        assert_eq!(restarted.total_by_ssid.get("Office").copied().unwrap_or(0), 0);
+    }
+
+    #[test]
+    fn corrupt_file_is_kept_as_backup() {
+        let dir = std::env::temp_dir().join("wifipilot-usage-corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("traffic-broken.json");
+        fs::write(&path, b"{not json").unwrap();
+
+        let u = Usage::load(&path);
+        assert!(u.total_by_ssid.is_empty(), "坏文件按空账处理，程序要能起来");
+        assert!(!path.exists(), "坏文件会被改名留底");
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("traffic-broken.json.bad-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "坏文件要留一份备份");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

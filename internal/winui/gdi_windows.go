@@ -562,9 +562,17 @@ func (c *Canvas) Free() {
 	if c == nil {
 		return
 	}
-	procSelectObject.Call(c.HDC, c.prev)
-	procDeleteObject.Call(c.hbm)
-	procDeleteDC.Call(c.HDC)
+	// 幂等：重复释放会把已经归还的 HDC/位图再删一次。
+	if c.HDC != 0 {
+		procSelectObject.Call(c.HDC, c.prev)
+		procDeleteDC.Call(c.HDC)
+		c.HDC = 0
+	}
+	if c.hbm != 0 {
+		procDeleteObject.Call(c.hbm)
+		c.hbm = 0
+	}
+	c.prev = 0
 	c.buf = nil
 }
 
@@ -700,14 +708,25 @@ func (c *Canvas) RoundRectBorder(r Rect, radius, border float64, borderRGB, fill
 }
 
 // Line draws a horizontal or vertical line.
+//
+// y0 == y1 画水平线，x0 == x1 画竖线。两者都不等时按水平线处理并画在 min(y0, y1)：
+// 以前这种调用会静默什么都不画，界面上表现为「分隔线全部消失」。
 func (c *Canvas) Line(x0, y0, x1, y1 int32, rgb uint32, alpha float64) {
-	if y0 == y1 {
-		c.RoundRect(Rect{Left: x0, Top: y0, Right: x1, Bottom: y0 + 1}, 0, rgb, alpha)
+	if x0 == x1 && y0 != y1 {
+		if y1 < y0 {
+			y0, y1 = y1, y0
+		}
+		c.RoundRect(Rect{Left: x0, Top: y0, Right: x0 + 1, Bottom: y1}, 0, rgb, alpha)
 		return
 	}
-	if x0 == x1 {
-		c.RoundRect(Rect{Left: x0, Top: y0, Right: x0 + 1, Bottom: y1}, 0, rgb, alpha)
+	if x1 < x0 {
+		x0, x1 = x1, x0
 	}
+	y := y0
+	if y1 < y {
+		y = y1
+	}
+	c.RoundRect(Rect{Left: x0, Top: y, Right: x1, Bottom: y + 1}, 0, rgb, alpha)
 }
 
 // Text draws text inside a rectangle. A zero font keeps the current one.

@@ -26,6 +26,8 @@ struct Inner {
     last_err: Option<String>,
     dropped: u64,
     last_try: Option<Instant>,
+    /// 上一次轮转失败的时间；失败后一分钟内不再重试。
+    rotate_blocked: Option<Instant>,
 }
 
 pub struct Logger {
@@ -43,6 +45,7 @@ impl Logger {
             last_err: None,
             dropped: 0,
             last_try: None,
+            rotate_blocked: None,
         };
         if let Some(p) = &path {
             if let Some(dir) = p.parent() {
@@ -130,12 +133,19 @@ fn append(g: &mut Inner, rec: &mut serde_json::Value) {
         Ok(()) => {
             g.size += line.len() as u64;
             if g.size > *MAX_SIZE.lock().unwrap() {
-                rotate(g);
+                // 轮转被拒（文件被占用）后一分钟内不再重试，免得每条记录都开关一次句柄。
+                let blocked = g.rotate_blocked.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+                if !blocked {
+                    rotate(g);
+                }
             }
         }
-        Err(_) => {
-            // 写失败不静默：下次写入会走重开路径。
-            g.last_err = Some("写入日志失败".to_string());
+        Err(e) => {
+            // 写失败（磁盘满、句柄失效）不能静默：丢掉句柄，下一次写入会走重开路径；
+            // 丢一条记一条，恢复后在日志里补记丢了多少条。
+            g.file = None;
+            g.dropped += 1;
+            g.last_err = Some(format!("写入日志失败：{e}"));
         }
     }
 }
@@ -148,7 +158,21 @@ fn rotate(g: &mut Inner) {
     for i in (1..3).rev() {
         let _ = fs::rename(suffixed(&path, i), suffixed(&path, i + 1));
     }
-    let _ = fs::rename(&path, suffixed(&path, 1));
+    if fs::rename(&path, suffixed(&path, 1)).is_err() {
+        // Windows 上日志文件被别的进程占着时 rename 会失败。继续往原文件追加，
+        // 记下错误并节流一分钟，否则每条记录都会走一遍「关句柄→改名→重开」。
+        g.rotate_blocked = Some(Instant::now());
+        match open_append(&path) {
+            Ok(f) => {
+                g.size = f.metadata().map(|m| m.len()).unwrap_or(0);
+                g.file = Some(f);
+                g.last_err = Some("日志轮转失败：文件被占用，稍后重试".to_string());
+            }
+            Err(e) => g.last_err = Some(e),
+        }
+        return;
+    }
+    g.rotate_blocked = None;
     g.size = 0;
     g.last_try = Some(Instant::now());
     match open_append(&path) {

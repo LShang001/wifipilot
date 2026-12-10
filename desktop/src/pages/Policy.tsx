@@ -23,6 +23,9 @@ interface Props {
 export default function Policy({ snapshot, onRefresh }: Props) {
   const [draft, setDraft] = useState<ConfigFile>(snapshot.config);
   const [saving, setSaving] = useState(false);
+  // 恢复默认会覆盖托管网络、流量限额、探测端点、热点与计费关键字、日界时刻等
+  // 全部自定义项，先让用户确认一次。
+  const [confirmReset, setConfirmReset] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
 
   // 外部改了配置（命令行、编辑器）时同步过来。快照每 10 秒刷新一次且每次都是新对象，
@@ -101,7 +104,7 @@ export default function Policy({ snapshot, onRefresh }: Props) {
           )}
         </div>
         <div className="flex items-center gap-2">
-          <Button size="sm" variant="ghost" onClick={reset} disabled={saving}>
+          <Button size="sm" variant="ghost" onClick={() => setConfirmReset(true)} disabled={saving}>
             <RotateCcw className="size-3.5" />
             恢复默认
           </Button>
@@ -111,6 +114,30 @@ export default function Policy({ snapshot, onRefresh }: Props) {
           </Button>
         </div>
       </div>
+
+      {confirmReset && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+          <div className="mb-2">
+            恢复默认会覆盖托管网络列表、流量限额、探测端点、热点与计费关键字、日界时刻等全部自定义项，并立即生效。
+          </div>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="danger"
+              loading={saving}
+              onClick={() => {
+                setConfirmReset(false);
+                void reset();
+              }}
+            >
+              确认恢复默认
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => setConfirmReset(false)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* 触发判定 */}
       <Card>

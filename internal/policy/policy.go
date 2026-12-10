@@ -235,6 +235,9 @@ func (c *Controller) Tick(dryRun bool) Decision {
 	if c.current != cur || !st.RadioOn {
 		if previous := c.stats[normalize(c.current)]; previous != nil {
 			previous.healthySince = time.Time{}
+			// 必须连「从什么时候开始慢」一起清：否则回到一个曾经慢过的网络时，
+			// 第一个 Degraded 样本就会拿残留的起点立刻触发持续高延迟切换。
+			previous.degradedSince = time.Time{}
 		}
 	}
 	c.current = cur
@@ -722,7 +725,9 @@ func (c *Controller) triggerFor(ssid string, s Sample, now time.Time) Trigger {
 				failed++
 			}
 		}
-		if failed >= c.cfg.IntermittentThreshold {
+		// 只有当前这次也不健康时才按间歇故障处理：网络刚恢复健康，
+		// 不该因为窗口里还留着几次历史失败就被换走。
+		if failed >= c.cfg.IntermittentThreshold && s.Health != Healthy {
 			return TriggerIntermittent
 		}
 	}

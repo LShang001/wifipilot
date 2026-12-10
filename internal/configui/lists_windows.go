@@ -135,6 +135,10 @@ func formatNetworks(nets []policy.NetworkPolicy) string {
 
 // parseNetworks reads one network per line: "ssid, priority, enabled". The
 // priority and the enabled flag are optional and default to 0 and true.
+//
+// 从右往左切：SSID 本身可以带逗号（如「Home, 2F」），从左切会把名字切断、
+// 还会把「2F」当优先级解析失败。右边的两个字段按 true/false 与非负整数识别，
+// 认不出来就整段都算 SSID。
 func parseNetworks(s string) ([]policy.NetworkPolicy, error) {
 	var out []policy.NetworkPolicy
 	for i, raw := range strings.Split(s, "\n") {
@@ -142,25 +146,33 @@ func parseNetworks(s string) ([]policy.NetworkPolicy, error) {
 		if line == "" {
 			continue
 		}
-		parts := strings.Split(line, ",")
-		ssid := strings.TrimSpace(parts[0])
-		if ssid == "" {
+		n := policy.NetworkPolicy{Priority: 0, Enabled: true}
+		rest := line
+		if cut := strings.LastIndex(rest, ","); cut >= 0 {
+			tail := strings.TrimSpace(rest[cut+1:])
+			if on, err := strconv.ParseBool(tail); err == nil {
+				n.Enabled = on
+				rest = rest[:cut]
+				if cut2 := strings.LastIndex(rest, ","); cut2 >= 0 {
+					p, err := strconv.Atoi(strings.TrimSpace(rest[cut2+1:]))
+					if err != nil || p < 0 {
+						return nil, fmt.Errorf("第 %d 行的优先级需要是非负整数", i+1)
+					}
+					n.Priority = p
+					rest = rest[:cut2]
+				}
+			} else if p, err := strconv.Atoi(tail); err == nil {
+				// 只写了优先级，没写启用状态。
+				if p < 0 {
+					return nil, fmt.Errorf("第 %d 行的优先级需要是非负整数", i+1)
+				}
+				n.Priority = p
+				rest = rest[:cut]
+			}
+		}
+		n.SSID = strings.TrimSpace(rest)
+		if n.SSID == "" {
 			return nil, fmt.Errorf("第 %d 行缺少网络名称", i+1)
-		}
-		n := policy.NetworkPolicy{SSID: ssid, Priority: 0, Enabled: true}
-		if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
-			p, err := strconv.Atoi(strings.TrimSpace(parts[1]))
-			if err != nil || p < 0 {
-				return nil, fmt.Errorf("第 %d 行的优先级需要是非负整数", i+1)
-			}
-			n.Priority = p
-		}
-		if len(parts) > 2 && strings.TrimSpace(parts[2]) != "" {
-			on, err := strconv.ParseBool(strings.TrimSpace(parts[2]))
-			if err != nil {
-				return nil, fmt.Errorf("第 %d 行的启用状态需要是 true 或 false", i+1)
-			}
-			n.Enabled = on
 		}
 		out = append(out, n)
 	}

@@ -5,7 +5,7 @@
 wifipilot 只在本机运行：
 
 - 不做遥测，不上传任何数据。
-- 不静默自更新。
+- 桌面版默认开启自动更新：只从本仓库 Release 拉 minisign 签名的安装包，公钥编在程序里，签名验不过一律不装；发现新版本默认直接装（可用 `auto_update_window` 限定到某个时间段），正在切网或等验证结果时会推迟十分钟，连续失败会熔断并停止自动尝试；可以在设置里关掉，改成只提示。
 - 不读取、不传输 WiFi 密码；切换网络用的是系统已保存的配置。
 - 设置窗口不监听任何端口。
 - MCP 服务只在 stdio 上说话，不开 socket。
@@ -16,7 +16,8 @@ wifipilot 只在本机运行：
 
 - 切换网络（`once --apply`、`switch`、`run`、`tray` 不带 `--dry-run`）
 - 打开无线射频
-- 写开机自启项
+- 写开机自启项（`autostart enable|disable`）
+- 写配置文件（`config set`、`config init`）
 
 只读命令（`scan`、`status`、`probe`、`rank`、`history`、不带 `--apply` 的 `once`）不会改任何东西。
 

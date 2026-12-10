@@ -37,6 +37,8 @@ type Logger struct {
 	lastErr error     // last reopen failure, cleared once the file is back
 	dropped int       // records lost while the file was unavailable
 	lastTry time.Time // last reopen attempt
+
+	rotateFailedAt time.Time // last failed rotation, throttles retries
 }
 
 // New opens the log file. An empty path yields a logger that discards writes.
@@ -99,10 +101,20 @@ func (l *Logger) append(rec map[string]any) {
 	b = append(b, '\n')
 	n, err := l.f.Write(b)
 	if err != nil {
+		// 写失败（磁盘满、句柄失效）不能静默：丢掉句柄让下一次写入走重开路径，
+		// 丢一条记一条，恢复后把丢了多少条补记进日志。
+		l.f.Close()
+		l.f = nil
+		l.dropped++
+		l.lastErr = err
 		return
 	}
 	l.size += int64(n)
 	if l.size > maxSize {
+		// 轮转失败后节流一分钟，避免每条记录都重走一遍开关句柄。
+		if !l.rotateFailedAt.IsZero() && time.Since(l.rotateFailedAt) < reopenInterval {
+			return
+		}
 		l.rotate()
 	}
 }
@@ -118,7 +130,22 @@ func (l *Logger) rotate() {
 	for i := 2; i >= 1; i-- {
 		os.Rename(fmt.Sprintf("%s.%d", l.path, i), fmt.Sprintf("%s.%d", l.path, i+1))
 	}
-	os.Rename(l.path, l.path+".1")
+	if err := os.Rename(l.path, l.path+".1"); err != nil {
+		// Windows 上日志文件被别的进程占着时改名会失败。继续往原文件追加，
+		// 记下错误并节流一分钟，否则每条记录都会重走一遍「关句柄→改名→重开」。
+		l.lastErr = err
+		l.rotateFailedAt = time.Now()
+		if f, err := openFile(l.path); err == nil {
+			if st, err := f.Stat(); err == nil {
+				l.f = f
+				l.size = st.Size()
+				return
+			}
+			f.Close()
+		}
+		return
+	}
+	l.rotateFailedAt = time.Time{}
 	l.size = 0
 	l.lastTry = time.Now()
 	f, err := openFile(l.path)

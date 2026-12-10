@@ -252,6 +252,9 @@ pub struct Windows {
     /// 按网卡描述做不区分大小写的子串匹配；为空表示取第一个网卡。
     interface_match: String,
     last_scan: Mutex<Option<Instant>>,
+    /// 扫描时读到的「SSID → 配置名」。WlanConnect 要的是配置名，多数机器上两者相同，
+    /// 但用户在系统里改过配置名时不同，不能想当然拿 SSID 当配置名。
+    profile_by_ssid: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl Windows {
@@ -259,6 +262,7 @@ impl Windows {
         Windows {
             interface_match: interface_match.to_string(),
             last_scan: Mutex::new(None),
+            profile_by_ssid: Mutex::new(std::collections::HashMap::new()),
         }
     }
 
@@ -387,6 +391,8 @@ impl Windows {
                         let need = layout.flags + 4;
                         let mut by_ssid: std::collections::HashMap<String, Network> = std::collections::HashMap::new();
                         let mut order: Vec<String> = Vec::new();
+                        let mut found_profiles: std::collections::HashMap<String, String> =
+                            std::collections::HashMap::new();
                         for i in 0..count {
                             let entry = std::slice::from_raw_parts(base.add(i * layout.stride), need);
                             let Some(ssid) = ssid_at(entry, NET_SSID_LEN_OFF, NET_SSID_OFF) else {
@@ -397,7 +403,11 @@ impl Windows {
                             if signal > 100 {
                                 signal = 100;
                             }
-                            let saved = !utf16_at(entry, NET_PROFILE_OFF, 256).is_empty();
+                            let profile = utf16_at(entry, NET_PROFILE_OFF, 256);
+                            let saved = !profile.is_empty();
+                            if saved {
+                                found_profiles.insert(ssid.clone(), profile);
+                            }
                             let connected = u32_at(entry, layout.flags) & FLAG_CONNECTED != 0;
                             match by_ssid.get_mut(&ssid) {
                                 Some(existing) => {
@@ -426,6 +436,7 @@ impl Windows {
                             }
                         }
                         let bands = bss_bands(&s);
+                        *self.profile_by_ssid.lock().unwrap() = found_profiles;
                         let networks = order
                             .into_iter()
                             .map(|ssid| {
@@ -461,22 +472,24 @@ impl Windows {
     /// 列表可能一直停在当前网络。
     fn maybe_trigger_scan(&self, s: &Session) {
         let due = {
-            let mut last = self.last_scan.lock().unwrap();
-            let due = match *last {
+            let last = self.last_scan.lock().unwrap();
+            match *last {
                 Some(t) => t.elapsed() > ACTIVE_SCAN_INTERVAL,
                 None => true,
-            };
-            if due {
-                *last = Some(Instant::now());
             }
-            due
         };
         if !due {
             return;
         }
-        unsafe {
-            WlanScan(s.handle, &s.guid, std::ptr::null(), std::ptr::null(), std::ptr::null_mut());
+        let rc = unsafe {
+            WlanScan(s.handle, &s.guid, std::ptr::null(), std::ptr::null(), std::ptr::null_mut())
+        };
+        if rc != 0 {
+            // 扫描被拒（网卡忙、定位服务关闭）：不记时间、不白等 2.5 秒，
+            // 下一轮还会再试，而不是把 30 秒窗口白白用掉。
+            return;
         }
+        *self.last_scan.lock().unwrap() = Some(Instant::now());
         std::thread::sleep(ACTIVE_SCAN_WAIT);
     }
 
@@ -518,30 +531,8 @@ impl Windows {
     }
 
     fn current_via_netsh(&self) -> Result<Connection, String> {
-        let out = Command::new("netsh")
-            .args(["wlan", "show", "interfaces"])
-            .output()
-            .map_err(|e| format!("WlanQueryInterface 与 netsh 兜底都失败：{e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
-        let mut c = Connection::default();
-        for line in text.lines() {
-            let line = line.trim();
-            let Some((key, val)) = line.split_once(':') else {
-                continue;
-            };
-            let key = key.trim().to_lowercase();
-            let val = val.trim();
-            match key.as_str() {
-                "ssid" => {
-                    c.ssid = val.to_string();
-                    c.connected = !val.is_empty();
-                }
-                "signal" => c.signal = parse_percent(val),
-                "profile" => c.profile = val.to_string(),
-                _ => {}
-            }
-        }
-        Ok(c)
+        let text = run_netsh(&["wlan", "show", "interfaces"])?;
+        Ok(parse_netsh_interfaces(&text, &self.interface_match))
     }
 
     /// 已保存的配置列表。
@@ -591,9 +582,20 @@ impl Windows {
     }
 
     /// 请求系统关联到一个已保存的配置。
+    ///
+    /// WlanConnect 要的是「配置名」而不是 SSID。扫描时读到过真实配置名就用它，
+    /// 没读到（还没扫过）才退回把 SSID 当配置名——两者不同的网络以前会一直连不上。
     pub fn connect(&self, ssid: &str) -> Result<(), String> {
+        let profile_name = self
+            .profile_by_ssid
+            .lock()
+            .unwrap()
+            .get(ssid)
+            .filter(|p| !p.is_empty())
+            .cloned()
+            .unwrap_or_else(|| ssid.to_string());
         let s = self.open()?;
-        let profile: Vec<u16> = ssid.encode_utf16().chain(std::iter::once(0)).collect();
+        let profile: Vec<u16> = profile_name.encode_utf16().chain(std::iter::once(0)).collect();
         let params = ConnectionParameters {
             connection_mode: CONNECTION_MODE_PROFILE,
             profile: profile.as_ptr(),
@@ -605,7 +607,9 @@ impl Windows {
         let rc = unsafe { WlanConnect(s.handle, &s.guid, &params, std::ptr::null_mut()) };
         s.close();
         if rc != 0 {
-            return Err(format!("WlanConnect({ssid}) 失败，错误码 {rc}"));
+            return Err(format!(
+                "WlanConnect({ssid}，配置名 {profile_name}) 失败，错误码 {rc}"
+            ));
         }
         Ok(())
     }
@@ -641,19 +645,28 @@ impl Windows {
             s.close();
             return Err(format!("WlanQueryInterface(radio_state) 失败，错误码 {rc}"));
         }
+        // 按返回长度校验，别信 number_of_phys：字段被污染时越界读是未定义行为。
         let on = unsafe {
             let rs = &*(data as *const RadioState);
-            let base = std::ptr::addr_of!(rs.phy[0]) as *const u8;
+            let phys = rs.number_of_phys as usize;
             let stride = std::mem::size_of::<PhyRadioState>();
-            let mut on = false;
-            for i in 0..rs.number_of_phys as usize {
-                let st = &*(base.add(i * stride) as *const PhyRadioState);
-                if st.hardware_radio_state == RADIO_STATE_ON && st.software_radio_state == RADIO_STATE_ON {
-                    on = true;
-                    break;
+            let need = 4 + stride * phys.max(1);
+            if phys == 0 || phys > 8 || (size as usize) < need {
+                false
+            } else {
+                let base = std::ptr::addr_of!(rs.phy[0]) as *const u8;
+                let mut on = false;
+                for i in 0..phys {
+                    let st = &*(base.add(i * stride) as *const PhyRadioState);
+                    if st.hardware_radio_state == RADIO_STATE_ON
+                        && st.software_radio_state == RADIO_STATE_ON
+                    {
+                        on = true;
+                        break;
+                    }
                 }
+                on
             }
-            on
         };
         unsafe { WlanFreeMemory(data as *mut c_void) };
         s.close();
@@ -701,16 +714,10 @@ impl Windows {
                 "WlanSetInterface(radio_state) 失败，错误码 {rc}，且拿不到网卡名称"
             ));
         }
-        let out = Command::new("netsh")
-            .args(["interface", "set", "interface", &format!("name={name}"), "admin=enabled"])
-            .output()
-            .map_err(|e| format!("WlanSetInterface 失败（错误码 {rc}），netsh 也无法启用 {name}：{e}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "WlanSetInterface 失败（错误码 {rc}），netsh 无法启用 {name}（可能需要管理员权限）：{}",
-                String::from_utf8_lossy(&out.stdout).trim()
-            ));
-        }
+        let name_arg = format!("name={name}");
+        run_netsh(&["interface", "set", "interface", &name_arg, "admin=enabled"]).map_err(|e| {
+            format!("WlanSetInterface 失败（错误码 {rc}），netsh 无法启用 {name}（可能需要管理员权限）：{e}")
+        })?;
         Ok(())
     }
 }
@@ -938,6 +945,95 @@ unsafe fn pick_net_layout(base: *const u8, count: usize) -> Option<NetLayout> {
     None
 }
 
+/// 跑一次 netsh 并把输出按 UTF-8 读回来。
+///
+/// 直接 `Command::new("netsh")` 有两个坑：中文系统上输出是 OEM 代码页（GBK），
+/// 按 UTF-8 解码会把中文 SSID 变成乱码；发布构建是 windows 子系统，起子进程会闪黑框。
+/// 这里统一走 `cmd /c chcp 65001` 并隐藏窗口。
+fn run_netsh(args: &[&str]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut line = String::from("chcp 65001>nul && netsh");
+    for a in args {
+        line.push(' ');
+        line.push_str(a);
+    }
+    let out = Command::new("cmd")
+        .args(["/c", &line])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("运行 netsh 失败：{e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "netsh 退出码 {:?}：{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// 解析 `netsh wlan show interfaces` 的输出。
+///
+/// 中文系统的键名是「名称 / 描述 / 信号 / 配置文件」，英文系统是 Name / Description /
+/// Signal / Profile，两套都认；多网卡时优先选描述匹配 interface_match 的那一块，
+/// 而不是取输出里最后一个匹配行。
+fn parse_netsh_interfaces(text: &str, interface_match: &str) -> Connection {
+    #[derive(Default)]
+    struct Block {
+        desc: String,
+        ssid: String,
+        signal: i32,
+        profile: String,
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut cur = Block::default();
+    let mut started = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_lowercase();
+        let val = v.trim();
+        let is_name = key == "name" || key == "名称";
+        if is_name && started {
+            blocks.push(std::mem::take(&mut cur));
+        }
+        if is_name {
+            started = true;
+        }
+        match key.as_str() {
+            "description" | "描述" => cur.desc = val.to_string(),
+            "ssid" => cur.ssid = val.to_string(),
+            "signal" | "信号" => cur.signal = parse_percent(val),
+            "profile" | "配置文件" => cur.profile = val.to_string(),
+            _ => {}
+        }
+    }
+    if started {
+        blocks.push(cur);
+    }
+
+    let want = interface_match.to_lowercase();
+    let pick = blocks
+        .iter()
+        .find(|b| !want.is_empty() && b.desc.to_lowercase().contains(&want))
+        .or_else(|| blocks.iter().find(|b| !b.ssid.is_empty()))
+        .or_else(|| blocks.first());
+    match pick {
+        Some(b) => Connection {
+            connected: !b.ssid.is_empty(),
+            ssid: b.ssid.clone(),
+            signal: b.signal,
+            profile: b.profile.clone(),
+            ..Connection::default()
+        },
+        None => Connection::default(),
+    }
+}
+
 fn parse_percent(s: &str) -> i32 {
     s.trim().trim_end_matches('%').trim().parse::<i32>().unwrap_or(0)
 }
@@ -980,6 +1076,43 @@ mod tests {
         assert_eq!(parse_percent("87%"), 87);
         assert_eq!(parse_percent(" 42 "), 42);
         assert_eq!(parse_percent("n/a"), 0);
+    }
+
+    #[test]
+    fn netsh_parser_handles_chinese_output_and_multiple_adapters() {
+        // 中文 Windows 的真实形状：键名是中文、SSID 里可以带逗号与汉字。
+        let text = "名称                   : WLAN\n描述                   : Intel(R) Wi-Fi 6E AX211 160MHz\n\
+                    状态                   : 已连接\nSSID                   : 我的网络, 2F\nBSSID                  : aa:bb:cc:dd:ee:ff\n\
+                    信号                   : 87%\n配置文件               : 我的网络, 2F\n\n\
+                    名称                   : WLAN 2\n描述                   : 另一块网卡\nSSID                   : other\n信号                   : 40%\n配置文件               : other\n";
+        let c = parse_netsh_interfaces(text, "Intel");
+        assert_eq!(c.ssid, "我的网络, 2F");
+        assert_eq!(c.signal, 87);
+        assert_eq!(c.profile, "我的网络, 2F");
+        assert!(c.connected);
+
+        // 按描述选中第二块，而不是拿输出里最后出现的 SSID。
+        let c2 = parse_netsh_interfaces(text, "另一块");
+        assert_eq!(c2.ssid, "other");
+        assert_eq!(c2.signal, 40);
+
+        // 描述匹配不上时，退回第一个真正连着网络的块。
+        let c3 = parse_netsh_interfaces(text, "不存在的网卡");
+        assert_eq!(c3.ssid, "我的网络, 2F");
+
+        // 英文输出同样认得。
+        let en = "Name                   : Wi-Fi\nDescription            : Intel(R) AX211\nSSID                   : Home\nSignal                 : 92%\nProfile                : Home\n";
+        let c4 = parse_netsh_interfaces(en, "Intel");
+        assert_eq!(c4.ssid, "Home");
+        assert_eq!(c4.signal, 92);
+    }
+
+    #[test]
+    fn netsh_parser_without_ssid_is_disconnected() {
+        let text = "名称 : WLAN\n描述 : Intel(R) AX211\n状态 : 已断开\n";
+        let c = parse_netsh_interfaces(text, "Intel");
+        assert!(!c.connected);
+        assert_eq!(c.ssid, "");
     }
 
     #[test]

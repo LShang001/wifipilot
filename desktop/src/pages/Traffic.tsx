@@ -23,6 +23,8 @@ interface Props {
 
 export default function Traffic({ snapshot, onRefresh }: Props) {
   const [resetting, setResetting] = useState(false);
+  // 清零是破坏性操作：先问一句再动，误点一次会把整月统计和路由器读数一起清掉。
+  const [confirmReset, setConfirmReset] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [routerSsid, setRouterSsid] = useState("");
   const [routerGb, setRouterGb] = useState(0);
@@ -144,15 +146,41 @@ export default function Traffic({ snapshot, onRefresh }: Props) {
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-4">
         <SectionTitle hint="按网卡字节计数折算，换网后归属到新网络">流量统计</SectionTitle>
-        <Button size="sm" variant="ghost" onClick={reset} loading={resetting}>
+        <Button size="sm" variant="ghost" onClick={() => setConfirmReset(true)} loading={resetting}>
           <RotateCcw className="size-3.5" />
           清零
         </Button>
       </div>
 
+      {confirmReset && (
+        <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+          <div className="mb-2">
+            清零会删掉全部按网络、按日、按月的累计，已录入的路由器本月与今日读数，以及限额提醒记录。这一步不能撤销。
+          </div>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="danger"
+              loading={resetting}
+              onClick={() => {
+                setConfirmReset(false);
+                void reset();
+              }}
+            >
+              确认清零
+            </Button>
+            <Button size="sm" variant="secondary" onClick={() => setConfirmReset(false)}>
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
+
       {message && (
         <div>
-          <Badge tone={message.includes("失败") ? "danger" : "success"}>{message}</Badge>
+          {/* 成功提示都以「已」开头；「先填网络名」「已用流量要大于 0」这类校验
+              以前不含「失败」两个字，会被染成成功色。 */}
+          <Badge tone={message.startsWith("已") ? "success" : "danger"}>{message}</Badge>
         </div>
       )}
 

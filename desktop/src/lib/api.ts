@@ -141,6 +141,8 @@ export interface ConfigFile {
   daily_reset_time: string;
   /** 发现新版本时自动下载、验签、覆盖安装并重启。 */
   auto_update: boolean;
+  /** 自动安装允许进行的本地时间段，「HH:MM-HH:MM」；00:00-00:00 表示不限。 */
+  auto_update_window: string;
 }
 
 /** 更新线程现在在干什么。 */
@@ -162,6 +164,10 @@ export interface UpdateStatus {
   downloaded_bytes: number | null;
   total_bytes: number | null;
   error: string | null;
+  /** 连续失败次数，达到上限后自动安装熔断。 */
+  consecutive_failures: number;
+  /** 自动安装当前是否被熔断挡住。 */
+  breaker_open: boolean;
 }
 
 export interface NetworkQuota {
@@ -325,9 +331,9 @@ export const api = {
     }),
   trafficClearRouterDay: (ssid: string) =>
     invoke<{ ssid: string; removed: boolean }>("traffic_clear_router_day", { ssid }),
-  /** 让更新线程立刻查一次，只查不装。 */
+  /** 只查不装：发现新版本停在 available 并提示；已有检查在跑时 reject。 */
   updateCheck: () => invoke<void>("update_check"),
-  /** 查、下载、验签、安装、重启一条龙，不等周期也不看自动更新开关。 */
+  /** 查、下载、验签、安装、重启一条龙，不等周期也不看自动更新开关；被拒绝时 reject。 */
   updateInstall: () => invoke<void>("update_install"),
 };
 

@@ -21,10 +21,13 @@ go vet ./...
 go test ./internal/... ./cmd/...
 ```
 
-桌面版：
+桌面版（两条命令各自独立，第二条先回到仓库根再执行）：
 
 ```powershell
 cd desktop/src-tauri && cargo test --lib
+```
+
+```powershell
 cd desktop && pnpm typecheck
 ```
 
@@ -35,7 +38,7 @@ cd desktop && pnpm typecheck
 1. **无线结构体偏移不要凭印象改**。`internal/wifi/wlan_windows.go` 与 `desktop/src-tauri/src/wifi.rs` 里的偏移是实测值，改动要同步对应的解析测试，并在真机跑一次 `scan`。
 2. **不要引入会让「断网」看起来像「在线」的东西**。探测不用代理、不跟重定向、不用 ping 判断。
 3. **不要读取或传输 WiFi 密码**。切换只用系统已保存的配置。
-4. **不要加遥测或自动更新**。
+4. **不要加遥测**。自动更新只允许走本仓库 Release 的签名包链路，不得引入其它联网行为。
 5. **新增命令、标志或退出码**要同步 `capabilities`、usage 文本与 README。
 
 ## 提交信息

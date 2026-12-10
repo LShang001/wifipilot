@@ -1131,17 +1131,6 @@ func (w *window) save() {
 		}
 	}
 
-	if w.auto != 0 && w.opts.SetAutostart != nil && w.opts.Autostart != nil {
-		want := winui.ToggleOn(w.auto)
-		if want != w.opts.Autostart() {
-			if err := w.opts.SetAutostart(want); err != nil {
-				winui.MessageBox(w.hwnd, "设置未保存", "开机自启："+err.Error(),
-					winui.MBOK|winui.MBIconWarning)
-				return
-			}
-		}
-	}
-
 	if err := cfg.Validate(); err != nil {
 		winui.MessageBox(w.hwnd, "设置未保存", "配置无效："+err.Error(),
 			winui.MBOK|winui.MBIconWarning)
@@ -1151,6 +1140,21 @@ func (w *window) save() {
 		winui.MessageBox(w.hwnd, "设置未保存", "写入配置失败："+err.Error(),
 			winui.MBOK|winui.MBIconError)
 		return
+	}
+
+	// 开机自启放最后写：它改的是注册表，失败也没法跟着配置一起回滚。
+	// 先保存配置再改自启，就不会出现「注册表改了但配置没保存」的半截状态。
+	if w.auto != 0 && w.opts.SetAutostart != nil && w.opts.Autostart != nil {
+		want := winui.ToggleOn(w.auto)
+		if want != w.opts.Autostart() {
+			if err := w.opts.SetAutostart(want); err != nil {
+				winui.MessageBox(w.hwnd, "配置已保存，开机自启未生效",
+					"配置已保存并立即生效，但开机自启没有改成功："+err.Error(),
+					winui.MBOK|winui.MBIconWarning)
+				winui.Destroy(w.hwnd)
+				return
+			}
+		}
 	}
 	winui.MessageBox(w.hwnd, "已保存",
 		"配置已保存并立即生效。无线网卡匹配项需要重启 wifipilot 才会生效。",

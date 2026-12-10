@@ -82,7 +82,7 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
     const avg = ok.length ? ok.reduce((a, p) => a + p.latency_ms, 0) / ok.length : 0;
     const worst = ok.reduce((a, p) => Math.max(a, p.latency_ms), 0);
     const failed = recent.filter((p) => p.health === "failed").length;
-    return { avg, worst, failed, total: recent.length };
+    return { avg, worst, failed, total: recent.length, okCount: ok.length };
   }, [recent]);
 
   const topCandidates = useMemo(
@@ -226,8 +226,15 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
             description="每次评估取最快成功端点的耗时；红色与琥珀色表示当次判定为断网或过慢"
             action={
               <div className="flex items-center gap-4 text-xs text-zinc-500 dark:text-zinc-400">
-                <span>均值 {Math.round(stats.avg)} ms</span>
-                <span>最差 {Math.round(stats.worst)} ms</span>
+                {/* 一次成功样本都没有时不能显示「均值 0 ms」：那看着像网络极快。 */}
+                {stats.okCount > 0 ? (
+                  <>
+                    <span>均值 {Math.round(stats.avg)} ms</span>
+                    <span>最差 {Math.round(stats.worst)} ms</span>
+                  </>
+                ) : (
+                  <span>均值 — · 最差 —</span>
+                )}
               </div>
             }
           />
@@ -463,14 +470,20 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
             <Metric
               label="当前网络本月"
               value={bytes(
-                snapshot.traffic.by_ssid.find((r) => r.ssid === current)?.month_bytes ?? 0,
+                snapshot.traffic.by_ssid.find((r) => r.ssid.toLowerCase() === current.toLowerCase())
+                  ?.effective_month_bytes ?? 0,
               )}
-              sub={current}
+              sub={current || "未连接"}
             />
           </div>
 
           {config.traffic_quotas.map((q) => {
-            const used = snapshot.traffic.by_ssid.find((r) => r.ssid === q.ssid)?.month_bytes ?? 0;
+            // 限额与后端 is_over_quota 用同一口径（有效值，含路由器上其它设备），
+            // 否则概览页会显示「未超额」而策略其实已经把这个网络排除掉了。
+            const row = snapshot.traffic.by_ssid.find(
+              (r) => r.ssid.toLowerCase() === q.ssid.toLowerCase(),
+            );
+            const used = row?.effective_month_bytes ?? 0;
             const limit = q.monthly_gb * 1e9;
             if (limit <= 0) return null;
             const ratio = used / limit;
