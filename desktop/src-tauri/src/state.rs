@@ -662,6 +662,8 @@ impl Shared {
             "daily_reset_time": cfg.daily_reset_time,
             "reset_minutes": reset_minutes,
             "by_ssid": by_ssid,
+            "speed_ssid": usage.last.as_ref().map(|sample| sample.ssid.as_str()),
+            "speeds": usage.speeds,
             "days": days,
         })
     }

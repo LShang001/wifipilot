@@ -4,13 +4,23 @@
 //! 每次采样与上一次相减得增量，增量记到当前关联的网络名下。计数器回绕（网卡重置或
 //! 系统重启）时把当前读数整体算作增量；第一次采样只记基线，不把开机以来的历史算进来。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use crate::traffic::Counters;
+
+const SPEED_WINDOW_MS: i64 = 3_600_000;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpeedSample {
+    pub at_ms: i64,
+    pub elapsed_ms: i64,
+    pub download_bps: f64,
+    pub upload_bps: f64,
+}
 
 /// 上一次采样的原始读数，用来算增量。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,6 +68,8 @@ pub struct Usage {
     /// 旧的基线既不知道中间用过哪个网络，也可能已经因为系统重启而回绕。
     #[serde(skip)]
     pub last: Option<LastSample>,
+    #[serde(skip)]
+    pub speeds: VecDeque<SpeedSample>,
     /// 已经提醒过的额度档位，避免每次评估都弹一遍。
     #[serde(default)]
     pub warned: HashMap<String, String>,
@@ -173,6 +185,7 @@ impl Usage {
     }
 
     pub fn update_for_adapter(&mut self, now_ms: i64, ssid: &str, guid: &str, c: Counters) -> u64 {
+        self.record_speed(now_ms, ssid, guid, c);
         let delta = match &self.last {
             // 第一次采样只记基线，不把开机以来的流量算进某个网络。
             None => 0,
@@ -206,6 +219,29 @@ impl Usage {
             *self.day_by_ssid.entry(format!("{day}|{ssid}")).or_insert(0) += delta;
         }
         delta
+    }
+
+    fn record_speed(&mut self, now_ms: i64, ssid: &str, guid: &str, counters: Counters) {
+        let Some(last) = &self.last else { return };
+        let elapsed_ms = now_ms.saturating_sub(last.at_ms);
+        if ssid.is_empty() || ssid != last.ssid || guid != last.adapter_guid || elapsed_ms <= 0 {
+            self.speeds.clear();
+            return;
+        }
+        while self.speeds.front().is_some_and(|point| point.at_ms <= now_ms - SPEED_WINDOW_MS) {
+            self.speeds.pop_front();
+        }
+        if !(1_000..=SPEED_WINDOW_MS).contains(&elapsed_ms)
+            || counters.in_bytes < last.in_bytes || counters.out_bytes < last.out_bytes {
+            return;
+        }
+        let seconds = elapsed_ms as f64 / 1000.0;
+        self.speeds.push_back(SpeedSample {
+            at_ms: now_ms,
+            elapsed_ms,
+            download_bps: (counters.in_bytes - last.in_bytes) as f64 / seconds,
+            upload_bps: (counters.out_bytes - last.out_bytes) as f64 / seconds,
+        });
     }
 
     /// 某个网络本月的用量（只算本机这张网卡）。
@@ -440,6 +476,42 @@ impl Usage {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn speed_uses_elapsed_time_and_never_persists() {
+        let mut usage = Usage::default();
+        let start = base_ms();
+        usage.update(start, "A", counters(100_000, 200_000));
+        assert!(usage.speeds.is_empty());
+        usage.update(start + 2500, "A", counters(105_000, 201_000));
+        usage.update(start + 32_500, "A", counters(105_000, 201_000));
+        assert_eq!(usage.speeds.len(), 2);
+        assert_eq!(usage.speeds[0].download_bps, 2000.0);
+        assert_eq!(usage.speeds[0].upload_bps, 400.0);
+        assert_eq!(usage.speeds[1].download_bps, 0.0);
+        assert_eq!(usage.speeds[1].elapsed_ms, 30_000);
+        assert_eq!(usage.today_usage(start), 6000);
+        assert!(serde_json::to_value(&usage).unwrap().get("speeds").is_none());
+    }
+
+    #[test]
+    fn speed_excludes_discontinuities_and_expires_old_data() {
+        let mut usage = Usage::default();
+        let start = base_ms();
+        usage.update(start, "A", counters(10, 20));
+        usage.update(start + 1000, "A", counters(100, 200));
+        usage.update(start + 2000, "A", counters(5, 10));
+        assert_eq!(usage.speeds.len(), 1);
+        usage.update(start + 3000, "B", counters(1000, 2000));
+        assert!(usage.speeds.is_empty());
+        usage.update(start + 4000, "B", counters(2000, 3000));
+        usage.update_for_adapter(start + 5000, "B", "other", counters(3000, 4000));
+        assert!(usage.speeds.is_empty());
+        usage.update(start + 6000, "B", counters(3001, 4001));
+        usage.update(start + 7000, "B", counters(3002, 4002));
+        assert_eq!(usage.speeds.len(), 1);
+        usage.update(start + 3_607_001, "B", counters(9000, 9000));
+        assert!(usage.speeds.is_empty());
+    }
     use super::*;
 
     fn counters(in_b: u64, out_b: u64) -> Counters {

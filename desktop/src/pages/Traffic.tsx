@@ -3,6 +3,7 @@ import { Gauge, Router, RotateCcw, ShieldAlert, Trash2 } from "lucide-react";
 
 import { api, type Snapshot } from "@/lib/api";
 import { ago, bytes, cn } from "@/lib/utils";
+import SpeedHistory from "@/components/SpeedHistory";
 import {
   Badge,
   Button,
@@ -219,6 +220,8 @@ export default function Traffic({ snapshot, onRefresh }: Props) {
           />
         </Card>
       </div>
+
+      <SpeedHistory snapshot={snapshot} />
 
       {/* 限额 */}
       {config.traffic_quotas.length > 0 && (

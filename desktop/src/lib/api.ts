@@ -208,7 +208,16 @@ export interface TrafficDay {
   bytes: number;
 }
 
+export interface SpeedSample {
+  at_ms: number;
+  elapsed_ms: number;
+  download_bps: number;
+  upload_bps: number;
+}
+
 export interface Traffic {
+  speed_ssid: string | null;
+  speeds: SpeedSample[];
   today_bytes: number;
   month_bytes: number;
   /** 日限额每天清零的时刻，「HH:MM」。 */
