@@ -46,6 +46,8 @@ pub struct File {
     pub exclude_metered: bool,
     #[serde(default = "d_true")]
     pub recover_disconnected: bool,
+    #[serde(default)]
+    pub auto_enable_radio: bool,
     #[serde(default = "d_true")]
     pub adaptive_interval: bool,
     #[serde(default = "d_verify_timeout")]
@@ -187,6 +189,7 @@ impl Default for File {
             exclude_hotspot: true,
             exclude_metered: true,
             recover_disconnected: true,
+            auto_enable_radio: false,
             adaptive_interval: true,
             verify_timeout_sec: d_verify_timeout(),
             networks: Vec::new(),
@@ -306,6 +309,7 @@ impl File {
             exclude_hotspot: self.exclude_hotspot,
             exclude_metered: self.exclude_metered,
             recover_disconnected: self.recover_disconnected,
+            auto_enable_radio: self.auto_enable_radio,
             verify_timeout: Duration::from_secs(self.verify_timeout_sec.max(1) as u64),
             networks: self.networks.clone(),
         }
@@ -473,6 +477,14 @@ mod tests {
         let saved = serde_json::to_value(&file).unwrap();
         assert_eq!(saved["future_option"], true);
         assert_eq!(saved["networks"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn radio_recovery_requires_explicit_opt_in() {
+        let old: File = serde_json::from_str(r#"{"recover_disconnected":true}"#).unwrap();
+        assert!(!old.policy().auto_enable_radio);
+        let enabled: File = serde_json::from_str(r#"{"auto_enable_radio":true}"#).unwrap();
+        assert!(enabled.policy().auto_enable_radio);
     }
 
     #[test]

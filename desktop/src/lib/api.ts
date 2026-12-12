@@ -128,6 +128,7 @@ export interface ConfigFile {
   exclude_hotspot: boolean;
   exclude_metered: boolean;
   recover_disconnected: boolean;
+  auto_enable_radio: boolean;
   adaptive_interval: boolean;
   verify_timeout_sec: number;
   networks: NetworkPolicy[];

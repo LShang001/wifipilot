@@ -99,7 +99,7 @@ export default function Policy({ snapshot, onRefresh }: Props) {
         <div className="flex items-center gap-3">
           <SectionTitle hint="改完点保存，策略与探测器立即生效">策略参数</SectionTitle>
           {dirty && <Badge tone="warning">有未保存的修改</Badge>}
-          {message && (
+          {message && (message.tone === "err" || !dirty) && (
             <Badge tone={message.tone === "ok" ? "success" : "danger"}>{message.text}</Badge>
           )}
         </div>
@@ -171,16 +171,16 @@ export default function Policy({ snapshot, onRefresh }: Props) {
       <Card>
         <CardHeader title="评估节奏与冷却" description="多久评估一次、两次切换之间至少隔多久" />
         <div className="divide-y divide-zinc-100 px-5 pb-2 dark:divide-zinc-800/70">
-          <Field label="评估间隔" hint="启动、发现异常或关闭放缓时使用这个间隔。">
+          <Field label="评估间隔" hint="启动时的基础间隔。关闭自适应后按此间隔评估。">
             <NumberField value={draft.check_interval_sec} onChange={(v) => set("check_interval_sec", v)} min={1} unit="秒" />
           </Field>
           <Field
-            label="稳定后放缓"
-            hint="连续 3 次健康后，至少每隔 30 秒评估一次。Windows 网卡或地址变化时可提前评估。"
+            label="自适应评估"
+            hint="连续 3 次健康后，间隔延长到至少 30 秒。疑似断网时，复查间隔缩短到最多 3 秒。"
           >
-            <Switch checked={draft.adaptive_interval} onChange={(v) => set("adaptive_interval", v)} label="稳定后放缓" />
+            <Switch checked={draft.adaptive_interval} onChange={(v) => set("adaptive_interval", v)} label="自适应评估" />
           </Field>
-          <Field label="两次切换最小间隔" hint="任何触发都要满足这个间隔。">
+          <Field label="两次切换最小间隔" hint="所有自动切换请求都受此限制，包括重试和回切失败后的退回。">
             <NumberField value={draft.min_switch_gap_sec} onChange={(v) => set("min_switch_gap_sec", v)} min={0} unit="秒" />
           </Field>
           <Field label="软触发冷却" hint="间歇性故障、持续慢与回切还要再等这么久；硬失败不受它限制。">
@@ -215,7 +215,23 @@ export default function Policy({ snapshot, onRefresh }: Props) {
             <Switch checked={draft.exclude_metered} onChange={(v) => set("exclude_metered", v)} label="排除计费网络" />
           </Field>
           <Field label="断线自动恢复" hint="完全没有关联任何网络时，自动连回一个已保存的网络。">
-            <Switch checked={draft.recover_disconnected} onChange={(v) => set("recover_disconnected", v)} label="断线自动恢复" />
+            <Switch
+              checked={draft.recover_disconnected}
+              onChange={(enabled) => setDraft((current) => ({
+                ...current,
+                recover_disconnected: enabled,
+                auto_enable_radio: enabled && current.auto_enable_radio,
+              }))}
+              label="断线自动恢复"
+            />
+          </Field>
+          <Field label="自动打开 Wi-Fi" hint="默认保持关闭。启用后，即使手动关掉 Wi-Fi，断线恢复也会尝试重新打开。">
+            <Switch
+              checked={draft.recover_disconnected && draft.auto_enable_radio}
+              disabled={!draft.recover_disconnected}
+              onChange={(enabled) => set("auto_enable_radio", enabled)}
+              label="自动打开 Wi-Fi"
+            />
           </Field>
         </div>
       </Card>

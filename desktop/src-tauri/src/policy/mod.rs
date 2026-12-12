@@ -268,6 +268,8 @@ pub struct Config {
     pub exclude_metered: bool,
     /// 完全没连上时是否自动连回一个已保存网络。
     pub recover_disconnected: bool,
+    #[serde(default)]
+    pub auto_enable_radio: bool,
     /// 切换后等待关联与首次判定的时间。
     pub verify_timeout: Duration,
     /// 托管列表；为空表示所有已保存网络都是候选，且不使用优先级。
@@ -292,6 +294,7 @@ impl Default for Config {
             exclude_hotspot: true,
             exclude_metered: true,
             recover_disconnected: true,
+            auto_enable_radio: false,
             verify_timeout: Duration::from_secs(30),
             networks: Vec::new(),
         }
@@ -579,6 +582,18 @@ impl Controller {
         self.current = cur.clone();
 
         if !st.radio_on {
+            if !self.cfg.auto_enable_radio || !self.cfg.recover_disconnected {
+                if !self.suspended {
+                    self.event(now, "suspend", &cur, "", Health::Unknown, Trigger::None, "无线射频已关闭，暂停自动连接");
+                }
+                self.pending = None;
+                self.suspended = true;
+                return Decision {
+                    action: Action::Suspend,
+                    reason: "等待用户打开 Wi-Fi".into(),
+                    ..Default::default()
+                };
+            }
             let mut d = Decision {
                 action: Action::RadioOn,
                 reason: "无线射频已关闭".to_string(),
@@ -616,7 +631,7 @@ impl Controller {
                     ..Default::default()
                 };
             }
-            if self.last_switch.is_some_and(|last| now - last < ms(self.cfg.min_switch_gap)) {
+            if self.waiting_for_gap(now) {
                 return Decision { trigger: Trigger::Disconnected, reason: "等待最小切换间隔".into(), ..Default::default() };
             }
             let why = "当前没有关联任何网络".to_string();
@@ -661,15 +676,13 @@ impl Controller {
             };
         }
 
-        if let Some(last) = self.last_switch {
-            if now - last < ms(self.cfg.min_switch_gap) {
-                return Decision {
-                    sample: Some(sample),
-                    trigger,
-                    reason: format!("触发 {}，但还没到两次切换的最小间隔", trigger.as_str()),
-                    ..Default::default()
-                };
-            }
+        if self.waiting_for_gap(now) {
+            return Decision {
+                sample: Some(sample),
+                trigger,
+                reason: format!("触发 {}，但还没到两次切换的最小间隔", trigger.as_str()),
+                ..Default::default()
+            };
         }
         if trigger != Trigger::HardDown && trigger != Trigger::Disconnected {
             if let Some(last) = self.last_switch {
@@ -685,6 +698,24 @@ impl Controller {
         }
         let why = format!("当前网络 {cur} 触发 {}", trigger.as_str());
         self.switch_to(now, &st, &cur, trigger, &why, dry_run)
+    }
+
+    fn waiting_for_gap(&self, now: Millis) -> bool {
+        self.last_switch.is_some_and(|last| now - last < ms(self.cfg.min_switch_gap))
+    }
+
+    fn request_switch(&mut self, target: &str, previous: &str, kind: Action, attempts: i32) -> Result<(), String> {
+        let requested = self.clock.now_ms();
+        self.last_switch = Some(requested);
+        self.switcher.switch(target)?;
+        self.pending = Some(PendingSwitch {
+            target: target.to_string(),
+            previous: previous.to_string(),
+            kind,
+            deadline: requested + ms(self.cfg.verify_timeout),
+            attempts,
+        });
+        Ok(())
     }
 
     /// 验证刚切过去的网络。返回 Some 表示这次 tick 被验证完全占用。
@@ -711,6 +742,9 @@ impl Controller {
                     ..Default::default()
                 });
             }
+            if self.waiting_for_gap(now) {
+                return Some(Decision { reason: "关联超时，等待最小切换间隔".into(), ..Default::default() });
+            }
             self.penalize(&p.target, now);
             self.event(now, "verify", &p.previous, &p.target, Health::Failed, Trigger::None, &format!("关联到 {} 超时", p.target));
             return Some(self.after_verify_failure(now, st, &p, dry_run));
@@ -727,9 +761,10 @@ impl Controller {
         }
         if matches!(sample.health, Health::Healthy | Health::Degraded) {
             self.pending = None;
-            self.last_switch = Some(now);
             self.record(&p.target, &sample, now);
-            self.event(now, "verified", &p.target, "", sample.health, Trigger::None, &format!("{} 已确认有网", p.target));
+            let verified = self.clock.now_ms();
+            let elapsed = verified.saturating_sub(self.last_switch.unwrap_or(now)).max(0);
+            self.event(verified, "verified", &p.target, "", sample.health, Trigger::None, &format!("{} 已确认有网，从连接请求到验证通过耗时 {elapsed} 毫秒", p.target));
             return Some(Decision {
                 sample: Some(sample),
                 reason: format!("{} 已验证通过", p.target),
@@ -737,6 +772,13 @@ impl Controller {
             });
         }
         let now = self.clock.now_ms();
+        if self.waiting_for_gap(now) {
+            return Some(Decision {
+                sample: Some(sample),
+                reason: format!("{} 暂未通过验证，等待最小切换间隔后复查", p.target),
+                ..Default::default()
+            });
+        }
         self.penalize(&p.target, now);
         let message = if sample.health == Health::Unknown || awaiting_address {
             format!("{} 联网验证超时", p.target)
@@ -749,11 +791,22 @@ impl Controller {
 
     fn after_verify_failure(&mut self, now: Millis, st: &State, p: &PendingSwitch, dry_run: bool) -> Decision {
         self.pending = None;
-        self.last_switch = Some(now);
         let cur = st.current.clone();
 
-        if p.kind == Action::Failback && !p.previous.is_empty() {
-            if let Err(err) = self.switcher.switch(&p.previous) {
+        let cands = self.rank(st, &cur, now);
+        let reverting = p.kind == Action::Failback && !p.previous.is_empty();
+        if reverting && cur == p.previous {
+            let sample = self.prober.probe();
+            if sample.health != Health::Unknown {
+                self.record(&cur, &sample, self.clock.now_ms());
+            }
+            let reason = format!("回切未完成，仍连接 {cur}，复查结果：{}", health_cn(sample.health));
+            self.event(self.clock.now_ms(), "status", &cur, "", sample.health, Trigger::Failback, &reason);
+            return Decision { sample: Some(sample), trigger: Trigger::Failback, reason, candidates: cands, ..Default::default() };
+        }
+        if reverting && cands.iter().any(|candidate| candidate.eligible && candidate.ssid == p.previous) {
+            if let Err(err) = self.request_switch(&p.previous, &cur, Action::Switch, 1) {
+                self.penalize(&p.previous, now);
                 self.event(now, "error", &cur, &p.previous, Health::Failed, Trigger::Failback, &format!("退回 {} 失败：{err}", p.previous));
                 return Decision {
                     trigger: Trigger::Failback,
@@ -761,10 +814,6 @@ impl Controller {
                     ..Default::default()
                 };
             }
-            self.pending = Some(PendingSwitch {
-                target: p.previous.clone(), previous: cur, kind: Action::Switch,
-                deadline: now + ms(self.cfg.verify_timeout), attempts: 1,
-            });
             self.event(now, "revert", &p.target, &p.previous, Health::Failed, Trigger::Failback, &format!("回切到 {} 失败，正在验证能否退回 {}", p.target, p.previous));
             return Decision {
                 action: Action::Switch,
@@ -775,7 +824,11 @@ impl Controller {
             };
         }
 
-        let cands = self.rank(st, &cur, now);
+        if reverting {
+            let why = cands.iter().find(|candidate| candidate.ssid == p.previous)
+                .map(|candidate| candidate.why.as_str()).unwrap_or("不在候选列表中");
+            self.event(now, "status", &cur, &p.previous, Health::Failed, Trigger::Failback, &format!("跳过退回 {}：{why}", p.previous));
+        }
         let Some(best) = first_eligible(&cands) else {
             self.event(now, "status", &cur, "", Health::Failed, Trigger::None, "验证失败，且已经没有可用候选");
             return Decision {
@@ -793,7 +846,7 @@ impl Controller {
                 ..Default::default()
             };
         }
-        if let Err(err) = self.switcher.switch(&best.ssid) {
+        if let Err(err) = self.request_switch(&best.ssid, &cur, Action::Switch, p.attempts + 1) {
             self.penalize(&best.ssid, now);
             self.event(now, "error", &cur, &best.ssid, Health::Failed, Trigger::None, &format!("切换到 {} 失败：{err}", best.ssid));
             return Decision {
@@ -802,13 +855,6 @@ impl Controller {
                 ..Default::default()
             };
         }
-        self.pending = Some(PendingSwitch {
-            target: best.ssid.clone(),
-            previous: cur.clone(),
-            kind: Action::Switch,
-            deadline: now + ms(self.cfg.verify_timeout),
-            attempts: p.attempts + 1,
-        });
         self.event(now, "switch", &cur, &best.ssid, Health::Failed, Trigger::None, &format!("改试下一个候选 {}", best.ssid));
         Decision {
             action: Action::Switch,
@@ -840,7 +886,7 @@ impl Controller {
                 ..Default::default()
             };
         }
-        if let Err(err) = self.switcher.switch(&best.ssid) {
+        if let Err(err) = self.request_switch(&best.ssid, cur, Action::Switch, 1) {
             self.penalize(&best.ssid, now);
             self.event(now, "error", cur, &best.ssid, Health::Failed, trigger, &format!("切换到 {} 失败：{err}", best.ssid));
             return Decision {
@@ -850,14 +896,6 @@ impl Controller {
                 ..Default::default()
             };
         }
-        self.pending = Some(PendingSwitch {
-            target: best.ssid.clone(),
-            previous: cur.to_string(),
-            kind: Action::Switch,
-            deadline: now + ms(self.cfg.verify_timeout),
-            attempts: 1,
-        });
-        self.last_switch = Some(now);
         self.event(now, "switch", cur, &best.ssid, Health::Failed, trigger, &format!("切换到 {}（{why}）", best.ssid));
         Decision {
             action: Action::Switch,
@@ -895,21 +933,13 @@ impl Controller {
             d.reason = format!("演练：会回切到 {pref}");
             return Some(d);
         }
-        if let Err(err) = self.switcher.switch(&pref) {
+        if let Err(err) = self.request_switch(&pref, cur, Action::Failback, 1) {
             self.penalize(&pref, now);
             self.event(now, "error", cur, &pref, sample.health, Trigger::Failback, &format!("回切失败：{err}"));
             d.action = Action::None;
             d.reason = format!("回切到 {pref} 失败：{err}");
             return Some(d);
         }
-        self.pending = Some(PendingSwitch {
-            target: pref.clone(),
-            previous: cur.to_string(),
-            kind: Action::Failback,
-            deadline: now + ms(self.cfg.verify_timeout),
-            attempts: 1,
-        });
-        self.last_switch = Some(now);
         self.event(now, "failback", cur, &pref, sample.health, Trigger::Failback, &format!("回切到首选网络 {pref}"));
         Some(d)
     }

@@ -3,7 +3,7 @@
 Windows 上「WiFi 没网时自动换到另一个可用 WiFi」的工具。仓库里有两套实现：
 
 - `cmd/`、`internal/` — Go 命令行版：单文件产物、零外部依赖，托盘、设置窗口、WLAN 与截图全部用 `syscall` 直连 Win32。
-- `desktop/` — Tauri 桌面版：纯 Rust 重写策略内核与无线层，React + TypeScript + Tailwind 界面。
+- `desktop/` — 开发主线：Tauri 桌面版，Rust 策略内核与无线层，React + TypeScript + Tailwind 界面。新增功能与策略修复以此为准，Go 版仅保留兼容，不要求双写。
 
 成熟度：原型。策略内核、CLI、托盘、桌面界面都已实现。真机上只跑通了「断网后自动切换」一条路径（2026-12-06 日志里两次切到备用 5G 网络并验证联网），回切与流量超限等场景仍未实测。
 
@@ -67,7 +67,7 @@ Rust 侧单测：`cd desktop/src-tauri && cargo test --lib`。
 | `internal/winui/` 与 `internal/configui/` | 设置窗口是自绘的（Canvas 加自定义控件类），布局在 `configui` 的 `layout()` |
 | `internal/policy/` | 触发判定与回切逻辑，`policy_test.go` 是回归基准 |
 | `internal/mcp/` | stdio 上的 MCP 服务；工具清单在 `main.go` 的 `mcpTools()`，写工具靠 `--allow-write` 暴露 |
-| `desktop/src-tauri/src/policy/` | Rust 版策略内核，`tests.rs` 与 Go 版 `policy_test.go` 场景一一对应 |
+| `desktop/src-tauri/src/policy/` | 主线策略内核，`tests.rs` 使用模拟时钟、网卡和探测器验证切换行为 |
 | `desktop/src-tauri/src/wifi.rs` | wlanapi 手写 FFI，偏移常量与双布局校验都在这里 |
 | `desktop/src-tauri/src/traffic.rs` | 网卡字节计数（GetIfTable2），按接口 GUID 精确匹配 |
 | `desktop/src-tauri/src/usage.rs` | 流量按网络、按日、按月累计，路由器口径与限额判定；日界由 `reset_minutes` 平移 |

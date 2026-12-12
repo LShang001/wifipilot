@@ -31,6 +31,7 @@ const MAX_EVENTS: usize = 500;
 const MAX_SAMPLES: usize = 360;
 const ADAPTIVE_HEALTHY_TICKS: u32 = 3;
 const QUIET_PROBE_INTERVAL_MS: u64 = 30_000;
+const FAILURE_RECHECK_MS: u64 = 3_000;
 const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(60);
 
 // ------------------------------------------------------------ 平台适配 ---
@@ -171,6 +172,9 @@ impl policy::Reader for Platform {
     fn read(&self) -> Result<State, String> {
         // 射频状态读不到就当它是开的，让扫描去暴露真正的问题。
         let radio_on = self.inner.wifi.radio_on().unwrap_or(true);
+        if !radio_on {
+            return Ok(State::default());
+        }
         let scan = self.inner.wifi.scan()?;
         let cur = self.inner.wifi.current().unwrap_or_default();
 
@@ -837,9 +841,17 @@ pub(crate) fn run_tick(shared: &Shared) -> Option<Decision> {
 }
 
 fn step_interval(daemon: &mut DaemonState, adaptive: bool, dec: &Decision) {
-    if !adaptive || dec.action != Action::None || dec.sample.as_ref().map(|s| s.health) != Some(Health::Healthy) {
+    let health = dec.sample.as_ref().map(|sample| sample.health);
+    daemon.interval_ms = daemon.base_interval_ms;
+    if !adaptive || dec.action != Action::None || dec.trigger != policy::Trigger::None {
         daemon.healthy_streak = 0;
-        daemon.interval_ms = daemon.base_interval_ms;
+        return;
+    }
+    if health != Some(Health::Healthy) {
+        daemon.healthy_streak = 0;
+        if health == Some(Health::Failed) {
+            daemon.interval_ms = daemon.base_interval_ms.min(FAILURE_RECHECK_MS);
+        }
         return;
     }
     daemon.healthy_streak = (daemon.healthy_streak + 1).min(ADAPTIVE_HEALTHY_TICKS);
@@ -869,6 +881,29 @@ mod tests {
         assert_eq!(daemon.interval_ms, QUIET_PROBE_INTERVAL_MS);
         step_interval(&mut daemon, true, &Decision::default());
         assert_eq!((daemon.interval_ms, daemon.healthy_streak), (10_000, 0));
+    }
+
+    #[test]
+    fn adaptive_rechecks_only_unconfirmed_failures() {
+        let mut daemon = DaemonState {
+            running: true, dry_run: false, base_interval_ms: 10_000, interval_ms: 30_000,
+            healthy_streak: 3, last_decision: None, last_tick_ms: None,
+        };
+        let mut decision = Decision {
+            sample: Some(Sample { health: Health::Failed, latency_ms: 0, reasons: vec![] }),
+            ..Default::default()
+        };
+        step_interval(&mut daemon, true, &decision);
+        assert_eq!((daemon.interval_ms, daemon.healthy_streak), (3000, 0));
+        step_interval(&mut daemon, false, &decision);
+        assert_eq!(daemon.interval_ms, 10_000);
+        decision.trigger = policy::Trigger::HardDown;
+        step_interval(&mut daemon, true, &decision);
+        assert_eq!(daemon.interval_ms, 10_000);
+        decision.trigger = policy::Trigger::None;
+        daemon.base_interval_ms = 2000;
+        step_interval(&mut daemon, true, &decision);
+        assert_eq!(daemon.interval_ms, 2000);
     }
 
     #[test]

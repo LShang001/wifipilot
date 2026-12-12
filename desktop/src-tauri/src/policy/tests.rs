@@ -1,6 +1,3 @@
-//! 策略内核的回归测试，场景与 Go 版 policy_test.go 一一对应，
-//! 用来保证 Rust 重写没有改变判定行为。
-
 use super::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -374,7 +371,13 @@ fn verification_failure_moves_to_next_candidate() {
     );
     h.set_probe(failed());
     h.ticks(3); // 切到 B
-    let d = h.tick(); // B 也没有外网
+    assert_eq!(h.tick().action, Action::None);
+    assert_eq!(h.c.status().pending, "B");
+    h.advance(Duration::from_millis(4999));
+    assert_eq!(h.c.tick(false).action, Action::None);
+    assert_eq!(h.wifi.switches(), vec!["B"]);
+    h.advance(Duration::from_millis(1));
+    let d = h.c.tick(false);
     assert_eq!(d.action, Action::Switch);
     assert_eq!(d.target, "C");
     assert_eq!(h.wifi.switches(), vec!["B".to_string(), "C".to_string()]);
@@ -550,9 +553,77 @@ fn disconnected_recovery_can_be_disabled() {
 }
 
 #[test]
-fn radio_off_is_turned_on() {
+fn radio_off_suspends_and_cancels_pending_verification() {
     let cfg = Config::default();
-    let mut h = new_harness(cfg, State { radio_on: false, ..Default::default() });
+    let mut h = new_harness(cfg, state("", vec![net("A", 80, Band::Ghz5, true)]));
+    assert_eq!(h.tick().action, Action::Switch);
+    h.wifi.0.lock().unwrap().state.radio_on = false;
+    assert_eq!(h.tick().action, Action::Suspend);
+    assert!(!h.c.has_pending());
+    assert_eq!(h.radio_calls.load(Ordering::SeqCst), 0);
+    assert!(h.backoff_of("A").is_none());
+    h.wifi.0.lock().unwrap().state.radio_on = true;
+    assert_eq!(h.tick().sample.unwrap().health, Health::Healthy);
+}
+
+#[test]
+fn disabled_recovery_leaves_radio_off() {
+    let cfg = Config { recover_disconnected: false, auto_enable_radio: true, ..Config::default() };
+    let mut h = new_harness(cfg, State::default());
+    assert_eq!(h.tick().action, Action::Suspend);
+    assert_eq!(h.radio_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn failed_verification_can_recover_before_the_gap_expires() {
+    let mut h = new_harness(Config::default(), state("", vec![net("A", 80, Band::Ghz5, true), net("B", 30, Band::Ghz5, true)]));
+    assert_eq!(h.tick().target, "A");
+    h.set_probe(failed());
+    assert_eq!(h.tick().action, Action::None);
+    h.set_probe(healthy());
+    assert_eq!(h.tick().sample.unwrap().health, Health::Healthy);
+    assert_eq!(h.wifi.switches(), vec!["A"]);
+    assert!(!h.c.has_pending());
+    assert!(h.backoff_of("A").is_none());
+}
+
+#[test]
+fn failed_request_respects_gap_even_when_disconnected() {
+    let mut h = new_harness(Config::default(), state("", vec![net("A", 80, Band::Ghz5, true), net("B", 30, Band::Ghz5, true)]));
+    h.wifi.fail_switch("A", "busy");
+    h.tick();
+    assert_eq!(h.tick().action, Action::None);
+    assert_eq!(h.wifi.switches(), vec!["A"]);
+    assert_eq!(h.tick().target, "B");
+}
+
+#[test]
+fn failback_revert_waits_for_gap() {
+    let cfg = Config { failback: true, failback_stable: Duration::ZERO, networks: managed(&["A", "B"]), ..Config::default() };
+    let mut h = new_harness(cfg, state("B", vec![net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true)]));
+    assert_eq!(h.tick().action, Action::Failback);
+    h.set_probe(failed());
+    assert_eq!(h.tick().action, Action::None);
+    assert_eq!(h.wifi.switches(), vec!["A"]);
+    h.advance(Duration::from_secs(5));
+    assert_eq!(h.c.tick(false).target, "B");
+}
+
+#[test]
+fn association_timeout_does_not_bypass_gap() {
+    let cfg = Config { verify_timeout: Duration::from_secs(5), ..Config::default() };
+    let mut h = new_harness(cfg, state("", vec![net("A", 80, Band::Ghz5, true), net("B", 30, Band::Ghz5, true)]));
+    h.wifi.set_associate(false);
+    assert_eq!(h.tick().target, "A");
+    assert_eq!(h.tick().action, Action::None);
+    assert_eq!(h.wifi.switches(), vec!["A"]);
+    assert_eq!(h.tick().target, "B");
+}
+
+#[test]
+fn radio_off_is_turned_on() {
+    let cfg = Config { auto_enable_radio: true, ..Config::default() };
+    let mut h = new_harness(cfg, State::default());
     let d = h.tick();
     assert_eq!(d.action, Action::RadioOn);
     assert_eq!(h.radio_calls.load(Ordering::SeqCst), 1);
@@ -606,6 +677,69 @@ fn failback_reverts_when_preferred_has_no_internet() {
     h.set_probe(healthy());
     assert!(h.tick().reason.contains("验证通过"));
     assert_eq!(h.c.status().current, "B");
+}
+
+#[test]
+fn failback_rechecks_previous_network_before_reverting() {
+    for blocked in ["quota", "disabled", "missing", "metered"] {
+        let mut cfg = Config {
+            failback: true, failback_stable: Duration::ZERO,
+            networks: managed(&["A", "B", "C"]), ..Config::default()
+        };
+        let mut harness = new_harness(cfg.clone(), state("B", vec![
+            net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true), net("C", 70, Band::Ghz5, true),
+        ]));
+        assert_eq!(harness.tick().action, Action::Failback);
+        match blocked {
+            "quota" => harness.wifi.0.lock().unwrap().state.networks[1].over_quota = true,
+            "disabled" => {
+                cfg.networks[1].enabled = false;
+                harness.c.set_config(cfg);
+            }
+            "missing" => { harness.wifi.0.lock().unwrap().state.networks.remove(1); }
+            _ => harness.wifi.0.lock().unwrap().state.networks[1].metered = true,
+        }
+        harness.set_probe(failed());
+        assert_eq!(harness.ticks(2).target, "C", "{blocked}");
+        assert_eq!(harness.wifi.switches(), vec!["A", "C"]);
+        assert!(!harness.kinds().contains(&"revert".to_string()));
+    }
+}
+
+#[test]
+fn failback_without_an_eligible_fallback_stops() {
+    let cfg = Config { failback: true, failback_stable: Duration::ZERO, networks: managed(&["A", "B"]), ..Config::default() };
+    let mut harness = new_harness(cfg, state("B", vec![net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true)]));
+    assert_eq!(harness.tick().action, Action::Failback);
+    harness.wifi.0.lock().unwrap().state.networks[1].over_quota = true;
+    harness.set_probe(failed());
+    assert_eq!(harness.ticks(2).action, Action::None);
+    assert_eq!(harness.wifi.switches(), vec!["A"]);
+    assert!(!harness.c.has_pending());
+}
+
+#[test]
+fn failback_timeout_rechecks_instead_of_reconnecting_current_network() {
+    let cfg = Config { failback: true, failback_stable: Duration::ZERO, networks: managed(&["A", "B"]), ..Config::default() };
+    let mut harness = new_harness(cfg, state("B", vec![net("A", 90, Band::Ghz5, true), net("B", 80, Band::Ghz5, true)]));
+    harness.wifi.set_associate(false);
+    assert_eq!(harness.tick().action, Action::Failback);
+    let decision = harness.ticks(3);
+    assert_eq!(decision.action, Action::None);
+    assert_eq!(decision.sample.unwrap().health, Health::Healthy);
+    assert!(!harness.c.has_pending());
+    assert_eq!(harness.wifi.switches(), vec!["A"]);
+}
+
+#[test]
+fn verified_event_reports_request_to_confirmation_time() {
+    let mut harness = new_harness(Config::default(), state("", vec![net("A", 80, Band::Ghz5, true)]));
+    harness.tick();
+    harness.advance(Duration::from_millis(1234));
+    harness.c.tick(false);
+    let events = harness.events.lock().unwrap();
+    let verified = events.iter().find(|event| event.kind == "verified").unwrap();
+    assert!(verified.message.contains("1234 毫秒"));
 }
 
 #[test]
