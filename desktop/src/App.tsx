@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   Activity,
+  HeartPulse,
   Gauge,
   History,
   LayoutDashboard,
@@ -21,6 +22,7 @@ import { useStream } from "@/hooks/useStream";
 import { Badge, Button, HealthDot, IconButton, Switch, healthTone } from "@/components/ui";
 
 import Dashboard from "@/pages/Dashboard";
+import HealthCheck from "@/pages/HealthCheck";
 import Networks from "@/pages/Networks";
 import Events from "@/pages/Events";
 import Policy from "@/pages/Policy";
@@ -28,12 +30,13 @@ import Traffic from "@/pages/Traffic";
 import Probes from "@/pages/Probes";
 import SettingsPage from "@/pages/Settings";
 
-type Page = "dashboard" | "networks" | "traffic" | "events" | "policy" | "probes" | "settings";
+type Page = "dashboard" | "networks" | "traffic" | "health" | "events" | "policy" | "probes" | "settings";
 
 const nav: { id: Page; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "dashboard", label: "概览", icon: LayoutDashboard },
   { id: "networks", label: "网络", icon: Wifi },
   { id: "traffic", label: "流量", icon: Gauge },
+  { id: "health", label: "网络体检", icon: HeartPulse },
   { id: "events", label: "事件", icon: History },
   { id: "policy", label: "策略", icon: SlidersHorizontal },
   { id: "probes", label: "探测", icon: Radar },
@@ -44,6 +47,7 @@ const pageTitle: Record<Page, { title: string; hint: string }> = {
   dashboard: { title: "概览", hint: "当前连接、实时健康与最近决策" },
   networks: { title: "网络", hint: "附近网络、候选打分与手动切换" },
   traffic: { title: "流量", hint: "本月用了多少、限额还剩多少" },
+  health: { title: "网络体检", hint: "手动检查连接质量，对比历次结果" },
   events: { title: "事件", hint: "策略引擎的每一次动作" },
   policy: { title: "策略", hint: "什么时候判定该换网、换到哪个" },
   probes: { title: "探测", hint: "连通性怎么判、每个端点当前表现" },
@@ -61,6 +65,7 @@ export default function App() {
     }
   });
   const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState("");
   const [preview, setPreview] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -92,6 +97,8 @@ export default function App() {
       if (event === "tick") {
         // 快照只读内存，不会触发扫描，tick 后整体刷新一次最省事。
         refresh();
+      } else if (event === "health_stage") {
+        setStage((current) => current ? String(data) : "");
       } else if (event === "policy_event") {
         const e = data as PolicyEvent;
         setSnapshot((prev) => {
@@ -159,6 +166,8 @@ export default function App() {
     switch (page) {
       case "dashboard":
         return <Dashboard snapshot={snapshot} onRefresh={refresh} />;
+      case "health":
+        return null;
       case "networks":
         return <Networks snapshot={snapshot} onRefresh={refresh} />;
       case "traffic":
@@ -187,7 +196,7 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="flex-1 space-y-0.5 px-2.5 py-2">
+        <nav className="min-h-0 flex-1 space-y-0.5 overflow-y-auto px-2.5 py-2">
           {nav.map((item) => {
             const Icon = item.icon;
             const active = page === item.id;
@@ -204,6 +213,7 @@ export default function App() {
               >
                 <Icon className={cn("size-4", active && "text-indigo-600 dark:text-indigo-400")} />
                 {item.label}
+                {item.id === "health" && stage && <RefreshCw className="ml-auto size-3.5 animate-spin" />}
               </button>
             );
           })}
@@ -292,7 +302,11 @@ export default function App() {
         )}
 
         <main className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-6xl px-6 py-6">{body}</div>
+          <div className="mx-auto max-w-6xl px-6 py-6">
+            {body}
+            {/* 切到其他页面时仍能接收结果，也保留取消入口。 */}
+            {snapshot && <HealthCheck active={page === "health"} stage={stage} setStage={setStage} />}
+          </div>
         </main>
       </div>
     </div>

@@ -928,3 +928,112 @@ fn validate_rejects_broken_configs() {
     ];
     assert!(cfg.validate().is_err());
 }
+
+// ------------------------------------------------------------ 健康静默测试 ---
+
+struct StaticProbe(Sample);
+
+impl Prober for StaticProbe {
+    fn probe(&self) -> Sample {
+        self.0.clone()
+    }
+}
+
+struct QuietReader {
+    full: State,
+    full_reads: Arc<AtomicI64>,
+}
+
+impl Reader for QuietReader {
+    fn read(&self) -> Result<State, String> {
+        self.full_reads.fetch_add(1, Ordering::SeqCst);
+        Ok(self.full.clone())
+    }
+
+    fn read_current(&self) -> Result<State, String> {
+        Ok(State {
+            radio_on: self.full.radio_on,
+            current: self.full.current.clone(),
+            visible: false,
+            networks: Vec::new(),
+        })
+    }
+}
+
+struct QuietSwitch(Arc<Mutex<Vec<String>>>);
+
+impl Switcher for QuietSwitch {
+    fn switch(&self, ssid: &str) -> Result<(), String> {
+        self.0.lock().unwrap().push(ssid.to_string());
+        Ok(())
+    }
+}
+
+fn quiet_controller(
+    sample: Sample,
+    current: &str,
+    full_reads: Arc<AtomicI64>,
+    switched: Arc<Mutex<Vec<String>>>,
+) -> Controller {
+    let networks = vec![
+        net(current, 60, Band::Ghz5, true),
+        net("Backup5G", 90, Band::Ghz5, true),
+    ];
+    let full = state(current, networks);
+    let cfg = Config { networks: managed(&[current, "Backup5G"]), ..Config::default() };
+    Controller::new(
+        cfg,
+        Box::new(QuietReader { full, full_reads }),
+        Box::new(StaticProbe(sample)),
+        Box::new(QuietSwitch(switched)),
+        None,
+        Box::new(FakeClock(Arc::new(AtomicI64::new(BASE_MS)))),
+        None,
+    )
+}
+
+#[test]
+fn healthy_ticks_stay_quiet_without_full_scan() {
+    let full_reads = Arc::new(AtomicI64::new(0));
+    let switched = Arc::new(Mutex::new(Vec::new()));
+    let mut c = quiet_controller(healthy(), "Home5G", full_reads.clone(), switched.clone());
+
+    for _ in 0..5 {
+        let d = c.tick(false);
+        assert_eq!(d.action, Action::None);
+        assert_eq!(d.trigger, Trigger::None);
+        assert!(d.candidates.is_empty(), "静默期不应扫描出候选列表");
+    }
+    assert_eq!(full_reads.load(Ordering::SeqCst), 0, "健康巡检不应触发完整扫描");
+    assert!(switched.lock().unwrap().is_empty());
+
+    // 手动预览（如点「评估」）应当立即扫描一次，并在结束后恢复静默。
+    c.preview();
+    assert_eq!(full_reads.load(Ordering::SeqCst), 1, "手动预览应做一次完整扫描");
+    let d = c.tick(false);
+    assert_eq!(d.action, Action::None);
+    assert_eq!(full_reads.load(Ordering::SeqCst), 1, "预览后应恢复静默巡检");
+}
+
+#[test]
+fn hard_failure_scans_candidates_and_switches() {
+    let full_reads = Arc::new(AtomicI64::new(0));
+    let switched = Arc::new(Mutex::new(Vec::new()));
+    let mut c = quiet_controller(failed(), "Home5G", full_reads.clone(), switched.clone());
+
+    let mut switched_to = String::new();
+    for _ in 0..5 {
+        let d = c.tick(false);
+        if d.action == Action::Switch {
+            switched_to = d.target.clone();
+            break;
+        }
+        assert_eq!(
+            full_reads.load(Ordering::SeqCst),
+            0,
+            "尚未达到切换触发条件前不应扫描周边网络"
+        );
+    }
+    assert_eq!(switched_to, "Backup5G", "触发硬断线后应扫描并切到可用候选");
+    assert!(full_reads.load(Ordering::SeqCst) >= 1, "触发切换时应已做过完整扫描");
+}

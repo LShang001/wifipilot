@@ -2,6 +2,7 @@
 
 pub mod commands;
 pub mod config;
+mod health;
 pub mod logx;
 pub mod netif;
 pub mod policy;
@@ -12,6 +13,7 @@ pub mod tray;
 pub mod update;
 pub mod usage;
 pub mod wifi;
+mod winrt_wifi;
 
 use tauri::Manager;
 
@@ -61,6 +63,7 @@ pub fn run() {
             let shared = state::Shared::start(app.handle().clone(), config::default_path())?;
             let updater = update::start(app.handle().clone(), shared.clone());
             app.manage(shared);
+            app.manage(health::Session::default());
             app.manage(updater);
             tray::setup(app.handle())?;
             Ok(())
@@ -87,6 +90,9 @@ pub fn run() {
             commands::config_reset,
             commands::history,
             commands::diag,
+            health::health_run,
+            health::health_cancel,
+            health::health_history,
             commands::probe_settings,
             commands::traffic_reset,
             commands::traffic_set_router,

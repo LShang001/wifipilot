@@ -356,6 +356,12 @@ impl Config {
 /// 读取当前无线状态。
 pub trait Reader: Send {
     fn read(&self) -> Result<State, String>;
+
+    /// 只读当前连接、不扫描周边网络的轻量读取（网络正常时后台静默巡检用）。
+    /// 默认与 `read` 相同；真实无线层覆盖它以避免扫描和位置敏感接口。
+    fn read_current(&self) -> Result<State, String> {
+        self.read()
+    }
 }
 
 /// 产生一次连通性采样。
@@ -415,6 +421,7 @@ pub struct Controller {
     last_switch: Option<Millis>,
     pending: Option<PendingSwitch>,
     suspended: bool,
+    force_scan: bool,
 }
 
 /// 控制器状态的只读视图。
@@ -498,6 +505,7 @@ impl Controller {
             last_switch: None,
             pending: None,
             suspended: false,
+            force_scan: false,
         };
         c.reload_managed();
         c
@@ -553,7 +561,12 @@ impl Controller {
     /// 评估一次当前状态。dry_run 为真时控制器绝不碰无线层，只报告会做什么。
     pub fn tick(&mut self, dry_run: bool) -> Decision {
         let now = self.clock.now_ms();
-        let st = match self.reader.read() {
+        let read_result = if self.force_scan {
+            self.reader.read()
+        } else {
+            self.reader.read_current()
+        };
+        let st = match read_result {
             Ok(st) => st,
             Err(err) => {
                 let msg = format!("读取无线状态失败：{err}");
@@ -634,8 +647,10 @@ impl Controller {
             if self.waiting_for_gap(now) {
                 return Decision { trigger: Trigger::Disconnected, reason: "等待最小切换间隔".into(), ..Default::default() };
             }
+            let mut scanned = st.clone();
+            self.scan_candidates(&mut scanned);
             let why = "当前没有关联任何网络".to_string();
-            return self.switch_to(now, &st, "", Trigger::Disconnected, &why, dry_run);
+            return self.switch_to(now, &scanned, "", Trigger::Disconnected, &why, dry_run);
         }
 
         if self.has_managed && !self.is_managed(&cur) {
@@ -697,11 +712,30 @@ impl Controller {
             }
         }
         let why = format!("当前网络 {cur} 触发 {}", trigger.as_str());
-        self.switch_to(now, &st, &cur, trigger, &why, dry_run)
+        let mut scanned = st.clone();
+        self.scan_candidates(&mut scanned);
+        self.switch_to(now, &scanned, &cur, trigger, &why, dry_run)
     }
 
     fn waiting_for_gap(&self, now: Millis) -> bool {
         self.last_switch.is_some_and(|last| now - last < ms(self.cfg.min_switch_gap))
+    }
+
+    /// 确需挑选候选时才做一次完整扫描；健康保持分支不会走到这里。
+    fn scan_candidates(&self, st: &mut State) {
+        if self.force_scan {
+            return;
+        }
+        match self.reader.read() {
+            Ok(full) => {
+                st.visible = full.visible;
+                st.networks = full.networks;
+            }
+            Err(_) => {
+                st.visible = false;
+                st.networks.clear();
+            }
+        }
     }
 
     fn request_switch(&mut self, target: &str, previous: &str, kind: Action, attempts: i32) -> Result<(), String> {
@@ -792,6 +826,9 @@ impl Controller {
     fn after_verify_failure(&mut self, now: Millis, st: &State, p: &PendingSwitch, dry_run: bool) -> Decision {
         self.pending = None;
         let cur = st.current.clone();
+        let mut scanned = st.clone();
+        self.scan_candidates(&mut scanned);
+        let st = &scanned;
 
         let cands = self.rank(st, &cur, now);
         let reverting = p.kind == Action::Failback && !p.previous.is_empty();
@@ -912,15 +949,20 @@ impl Controller {
             return None;
         }
         let healthy_since = self.stats.get(&normalize(cur))?.healthy_since?;
-        if now - healthy_since < ms(self.cfg.failback_stable) || !st.visible {
+        if now - healthy_since < ms(self.cfg.failback_stable) {
             return None;
         }
         let gap = self.cfg.min_switch_gap.max(self.cfg.cooldown);
         if self.last_switch.is_some_and(|last| now - last < ms(gap)) {
             return None;
         }
+        let mut scanned = st.clone();
+        self.scan_candidates(&mut scanned);
+        if !scanned.visible {
+            return None;
+        }
         let preferred = normalize(&self.preferred()?);
-        let pref = self.rank(st, cur, now).into_iter()
+        let pref = self.rank(&scanned, cur, now).into_iter()
             .find(|candidate| candidate.eligible && normalize(&candidate.ssid) == preferred)?.ssid;
         let mut d = Decision {
             action: Action::Failback,
@@ -1191,11 +1233,14 @@ impl Controller {
         let stats = self.stats.clone();
         let current = self.current.clone();
         let suspended = self.suspended;
+        let force_scan = self.force_scan;
+        self.force_scan = true;
         let emit = self.emit.take();
         let decision = self.tick(true);
         self.stats = stats;
         self.current = current;
         self.suspended = suspended;
+        self.force_scan = force_scan;
         self.emit = emit;
         decision
     }

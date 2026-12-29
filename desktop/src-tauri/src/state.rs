@@ -196,6 +196,21 @@ impl policy::Reader for Platform {
         }
         Ok(st)
     }
+
+    fn read_current(&self) -> Result<State, String> {
+        let radio_on = self.inner.wifi.radio_on().unwrap_or(true);
+        if !radio_on {
+            return Ok(State::default());
+        }
+        // 免位置轻量查询：不扫描周边 Wi-Fi，避免网络正常时触发系统「位置正在使用中」。
+        let cur = self.inner.wifi.current().unwrap_or_default();
+        Ok(State {
+            radio_on,
+            current: cur.ssid,
+            visible: false,
+            networks: Vec::new(),
+        })
+    }
 }
 
 impl policy::Prober for Platform {

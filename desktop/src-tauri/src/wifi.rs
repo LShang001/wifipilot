@@ -1,9 +1,14 @@
 //! 无线层：直接调 wlanapi.dll，不经过任何包装库。
 //!
-//! 结构体偏移来自真机实测。当前 Windows 版本的 WLAN_CONNECTION_ATTRIBUTES 与
-//! WLAN_AVAILABLE_NETWORK 在 SSID 之后比 SDK 头文件靠后 4 字节，而缓冲区大小
-//! 不足以区分两种布局，所以两套偏移都试，取字段值合理的那一套；任何一步解析
-//! 不过就退回 netsh 或已保存配置列表，绝不把垃圾数据交给策略层。
+//! 位置约束：Windows 11 24H2 起 WlanGetAvailableNetworkList、WlanGetNetworkBssList、
+//! WlanQueryInterface(current_connection)、WlanScan 都会触发任务栏「位置正在使用中」指示器。
+//! 因此 current() 只用免位置接口：SSID/配置名走 WinRT GetConnectedSsid（winrt_wifi），
+//! 信号/频段/速率走 WlanQueryInterface(realtime_connection_quality=19)，任何一步失败
+//! 才退回 netsh；绝不退回位置敏感的 WlanQueryInterface(current_connection)。
+//!
+//! scan() 属于按需扫描（只在断网选网、切换或手动查看时调用），结构体偏移来自真机实测。
+//! WLAN_AVAILABLE_NETWORK 在 SSID 之后比 SDK 头文件靠后 4 字节，两套偏移都试，
+//! 取字段值合理的那一套；解析不过就退回已保存配置列表，绝不把垃圾数据交给策略层。
 
 use std::os::raw::c_void;
 use std::process::Command;
@@ -19,19 +24,21 @@ type Handle = isize;
 
 const WLAN_CLIENT_VERSION: u32 = 2;
 const OPCODE_RADIO_STATE: u32 = 4;
-const OPCODE_CURRENT_CONNECTION: u32 = 7;
+const OPCODE_REALTIME_QUALITY: u32 = 19;
 const CONNECTION_MODE_PROFILE: u32 = 0;
 const BSS_TYPE_INFRASTRUCTURE: u32 = 1;
 const BSS_TYPE_ANY: u32 = 3;
-const INTERFACE_STATE_CONNECTED: u32 = 1;
 const RADIO_STATE_ON: u32 = 1;
 const FLAG_CONNECTED: u32 = 0x0000_0001;
 
-// WLAN_CONNECTION_ATTRIBUTES：SSID 之前的字段按 SDK 头文件布局。
-const CONN_STATE_OFF: usize = 0;
-const CONN_PROFILE_OFF: usize = 8;
-const CONN_SSID_LEN_OFF: usize = 520;
-const CONN_SSID_OFF: usize = 524;
+// WLAN_REALTIME_CONNECTION_QUALITY（opcode 19）：头 24B，链路项从 24 起、步长 272B。
+// 步长里的 wlanRateSet 真实定义是 ULONG uRateSetLength + USHORT usRateSet[126] = 256B。
+// 字段名叫 ulChannelCenterFrequencyMhz、官方文档文字写 kHz，真机实测给的是 MHz（如 5805），
+// 解析时按数值范围兼容两种口径。
+const Q_LINKS_OFF: usize = 24;
+const Q_LINK_STRIDE: usize = 272;
+const Q_LINK_FREQ_OFF: usize = 4;
+const MAX_QUALITY_BYTES: usize = 65_536;
 
 // WLAN_AVAILABLE_NETWORK：配置名与 SSID 同样按头文件布局。
 const NET_PROFILE_OFF: usize = 0;
@@ -79,6 +86,14 @@ impl Guid {
             self.data4[6],
             self.data4[7]
         )
+    }
+
+    /// 按 Windows GUID 的小端内存布局与 16 字节缓冲比较。
+    pub(crate) fn matches_bytes(&self, bytes: &[u8; 16]) -> bool {
+        self.data1.to_le_bytes().as_slice() == &bytes[0..4]
+            && self.data2.to_le_bytes().as_slice() == &bytes[4..6]
+            && self.data3.to_le_bytes().as_slice() == &bytes[6..8]
+            && self.data4.as_slice() == &bytes[8..16]
     }
 }
 
@@ -178,15 +193,6 @@ extern "system" {
     fn WlanFreeMemory(mem: *mut c_void);
 }
 
-/// SSID 之后那几个字段的偏移。
-#[derive(Clone, Copy)]
-struct ConnLayout {
-    phy: usize,
-    signal: usize,
-    rx: usize,
-    tx: usize,
-}
-
 /// 可用网络列表的步长与 SSID 之后字段的偏移。
 #[derive(Clone, Copy)]
 struct NetLayout {
@@ -194,11 +200,6 @@ struct NetLayout {
     signal: usize,
     flags: usize,
 }
-
-const CONN_LAYOUTS: [ConnLayout; 2] = [
-    ConnLayout { phy: 568, signal: 576, rx: 580, tx: 584 }, // 当前 Windows 版本
-    ConnLayout { phy: 564, signal: 572, rx: 576, tx: 580 }, // SDK 头文件布局
-];
 
 const NET_LAYOUTS: [NetLayout; 2] = [
     NetLayout { stride: 628, signal: 604, flags: 620 }, // 当前 Windows 版本
@@ -493,40 +494,52 @@ impl Windows {
         std::thread::sleep(ACTIVE_SCAN_WAIT);
     }
 
-    /// 当前连接。WlanQueryInterface 被拒绝（定位服务关闭）或返回的结构看不懂时，
-    /// 退回 netsh。
+    /// 当前连接（免位置）。WinRT 读取失败时退回 netsh；未关联 WiFi 时直接返回默认空连接。
     pub fn current(&self) -> Result<Connection, String> {
+        match self.current_without_location() {
+            Ok(conn) => Ok(conn),
+            Err(_) => self.current_via_netsh(),
+        }
+    }
+
+    fn current_without_location(&self) -> Result<Connection, String> {
         let s = self.open()?;
-        let raw = query_current(&s);
-        // 频段要趁会话还在时查。
-        let bands = bss_bands(&s);
+        let profile = crate::winrt_wifi::connected_profile(&s.guid);
+        let quality = query_realtime_quality(&s)
+            .ok()
+            .and_then(|b| parse_realtime_quality(&b));
         s.close();
 
-        let b = match raw {
-            Ok(b) => b,
-            Err(_) => return self.current_via_netsh(),
-        };
-        if u32_at(&b, CONN_STATE_OFF) != INTERFACE_STATE_CONNECTED {
+        let Some((ssid, profile_name)) = profile? else {
             return Ok(Connection::default());
-        }
-        let Some(ssid) = ssid_at(&b, CONN_SSID_LEN_OFF, CONN_SSID_OFF) else {
-            return self.current_via_netsh();
         };
-        let Some(layout) = pick_conn_layout(&b) else {
-            return self.current_via_netsh();
-        };
-        let mut signal = u32_at(&b, layout.signal) as i32;
-        if signal > 100 {
-            signal = 100;
+        if !profile_name.is_empty() {
+            self.profile_by_ssid
+                .lock()
+                .unwrap()
+                .insert(ssid.clone(), profile_name.clone());
         }
+        if let Some(q) = quality {
+            return Ok(Connection {
+                connected: true,
+                ssid,
+                signal: q.signal,
+                rx_rate_kbps: q.rx_rate_kbps,
+                tx_rate_kbps: q.tx_rate_kbps,
+                profile: profile_name,
+                band: q.band,
+            });
+        }
+        // 老驱动不支持 opcode 19 时，用 netsh 补信号/频段/速率；SSID 与配置名仍以 WinRT 为准。
+        let fallback = self.current_via_netsh().unwrap_or_default();
         Ok(Connection {
             connected: true,
-            band: bands.get(&ssid).copied().unwrap_or(Band::Unknown),
             ssid,
-            signal,
-            rx_rate_kbps: u32_at(&b, layout.rx),
-            tx_rate_kbps: u32_at(&b, layout.tx),
-            profile: utf16_at(&b, CONN_PROFILE_OFF, 256),
+            signal: fallback.signal,
+            rx_rate_kbps: fallback.rx_rate_kbps,
+            tx_rate_kbps: fallback.tx_rate_kbps,
+            profile: profile_name,
+            band: fallback.band,
         })
     }
 
@@ -722,14 +735,15 @@ impl Windows {
     }
 }
 
-fn query_current(s: &Session) -> Result<Vec<u8>, String> {
+/// wlan_intf_opcode_realtime_connection_quality（19）：微软文档明确不含位置敏感字段、不需要位置权限。
+fn query_realtime_quality(s: &Session) -> Result<Vec<u8>, String> {
     let mut data: *mut u8 = std::ptr::null_mut();
     let mut size: u32 = 0;
     let rc = unsafe {
         WlanQueryInterface(
             s.handle,
             &s.guid,
-            OPCODE_CURRENT_CONNECTION,
+            OPCODE_REALTIME_QUALITY,
             0,
             &mut size,
             &mut data,
@@ -737,16 +751,61 @@ fn query_current(s: &Session) -> Result<Vec<u8>, String> {
         )
     };
     if rc != 0 || data.is_null() {
-        return Err(format!("WlanQueryInterface(current_connection) 失败，错误码 {rc}"));
+        return Err(format!("WlanQueryInterface(realtime_connection_quality) 失败，错误码 {rc}"));
     }
-    if size == 0 || size > 4096 {
+    if size < Q_LINKS_OFF as u32 || size as usize > MAX_QUALITY_BYTES {
         unsafe { WlanFreeMemory(data as *mut c_void) };
-        return Err(format!("WlanQueryInterface 返回了不合理的长度 {size}"));
+        return Err(format!("WlanQueryInterface(19) 返回了不合理的长度 {size}"));
     }
     // 先拷贝再释放：调用方绝不读 Windows 拥有的内存。
     let out = unsafe { std::slice::from_raw_parts(data, size as usize).to_vec() };
     unsafe { WlanFreeMemory(data as *mut c_void) };
     Ok(out)
+}
+
+struct QualityInfo {
+    signal: i32,
+    rx_rate_kbps: u32,
+    tx_rate_kbps: u32,
+    band: Band,
+}
+
+fn parse_realtime_quality(b: &[u8]) -> Option<QualityInfo> {
+    if b.len() < Q_LINKS_OFF {
+        return None;
+    }
+    let signal = u32_at(b, 4);
+    if signal > 100 {
+        return None;
+    }
+    let rx = u32_at(b, 8);
+    let tx = u32_at(b, 12);
+    if !plausible_rate(rx) || !plausible_rate(tx) {
+        return None;
+    }
+    let num_links = u32_at(b, 20) as usize;
+    let mut band = Band::Unknown;
+    if num_links > 0 && num_links <= 16 {
+        for i in 0..num_links {
+            let off = Q_LINKS_OFF + i * Q_LINK_STRIDE + Q_LINK_FREQ_OFF;
+            if off + 4 > b.len() {
+                break;
+            }
+            let freq = u32_at(b, off);
+            let khz = if freq > 0 && freq < 100_000 { freq * 1000 } else { freq };
+            let candidate = band_from_frequency(khz);
+            if candidate != Band::Unknown {
+                band = candidate;
+                break;
+            }
+        }
+    }
+    Some(QualityInfo {
+        signal: signal as i32,
+        rx_rate_kbps: rx,
+        tx_rate_kbps: tx,
+        band,
+    })
 }
 
 /// 把每个可见 SSID 映射到它最强接入点的频段。
@@ -897,27 +956,6 @@ fn plausible_rate(kbps: u32) -> bool {
     kbps == 0 || (1000..=10_000_000).contains(&kbps)
 }
 
-/// 返回尾部字段取值合理的那套布局：已知 PHY 类型、信号百分比、速率落在合理区间。
-fn pick_conn_layout(b: &[u8]) -> Option<ConnLayout> {
-    for l in CONN_LAYOUTS {
-        if l.tx + 4 > b.len() {
-            continue;
-        }
-        let phy = u32_at(b, l.phy);
-        if phy == 0 || phy > 16 {
-            continue;
-        }
-        if u32_at(b, l.signal) > 100 {
-            continue;
-        }
-        if !plausible_rate(u32_at(b, l.rx)) || !plausible_rate(u32_at(b, l.tx)) {
-            continue;
-        }
-        return Some(l);
-    }
-    None
-}
-
 fn net_entry_valid(entry: &[u8], l: &NetLayout) -> bool {
     if ssid_at(entry, NET_SSID_LEN_OFF, NET_SSID_OFF).is_none() {
         return false;
@@ -985,6 +1023,7 @@ fn parse_netsh_interfaces(text: &str, interface_match: &str) -> Connection {
         ssid: String,
         signal: i32,
         profile: String,
+        band: Band,
     }
 
     let mut blocks: Vec<Block> = Vec::new();
@@ -1009,6 +1048,7 @@ fn parse_netsh_interfaces(text: &str, interface_match: &str) -> Connection {
             "ssid" => cur.ssid = val.to_string(),
             "signal" | "信号" => cur.signal = parse_percent(val),
             "profile" | "配置文件" => cur.profile = val.to_string(),
+            "band" | "频带" => cur.band = parse_band(val),
             _ => {}
         }
     }
@@ -1027,6 +1067,7 @@ fn parse_netsh_interfaces(text: &str, interface_match: &str) -> Connection {
             connected: !b.ssid.is_empty(),
             ssid: b.ssid.clone(),
             signal: b.signal,
+            band: b.band,
             profile: b.profile.clone(),
             ..Connection::default()
         },
@@ -1036,6 +1077,16 @@ fn parse_netsh_interfaces(text: &str, interface_match: &str) -> Connection {
 
 fn parse_percent(s: &str) -> i32 {
     s.trim().trim_end_matches('%').trim().parse::<i32>().unwrap_or(0)
+}
+
+fn parse_band(s: &str) -> Band {
+    let compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    match compact.to_ascii_lowercase().as_str() {
+        "2.4ghz" => Band::Ghz24,
+        "5ghz" => Band::Ghz5,
+        "6ghz" => Band::Ghz6,
+        _ => Band::Unknown,
+    }
 }
 
 #[cfg(test)]
@@ -1137,5 +1188,89 @@ mod tests {
         assert!(plausible_rate(1_000));
         assert!(!plausible_rate(500));
         assert!(!plausible_rate(20_000_000));
+    }
+
+    #[test]
+    fn realtime_quality_parses_mhz_and_khz_center_frequency() {
+        // 本机实测：296 字节、ulLinkQuality=67、Rx=576000kbps、Tx=865000kbps、ulNumLinks=1、中心频率 5805(MHz)。
+        let mut b = vec![0u8; 296];
+        b[0..4].copy_from_slice(&10u32.to_le_bytes()); // dot11PhyType = WiFi6
+        b[4..8].copy_from_slice(&67u32.to_le_bytes());
+        b[8..12].copy_from_slice(&576_000u32.to_le_bytes());
+        b[12..16].copy_from_slice(&865_000u32.to_le_bytes());
+        b[20..24].copy_from_slice(&1u32.to_le_bytes()); // ulNumLinks = 1
+        let freq_off = Q_LINKS_OFF + Q_LINK_FREQ_OFF;
+        b[freq_off..freq_off + 4].copy_from_slice(&5805u32.to_le_bytes());
+        b[36..40].copy_from_slice(&(-49i32).to_le_bytes()); // lRssi 在链路项 +12 字节处
+
+        let q = parse_realtime_quality(&b).expect("实测布局必须解析成功");
+        assert_eq!(q.signal, 67);
+        assert_eq!(q.rx_rate_kbps, 576_000);
+        assert_eq!(q.tx_rate_kbps, 865_000);
+        assert_eq!(q.band, Band::Ghz5);
+
+        // 若某驱动按文档文字返回 kHz（5805000），同样识别为 5GHz。
+        b[freq_off..freq_off + 4].copy_from_slice(&5_805_000u32.to_le_bytes());
+        assert_eq!(parse_realtime_quality(&b).unwrap().band, Band::Ghz5);
+
+        // 2.4GHz（2412 MHz）与 6GHz（6125 MHz）。
+        b[freq_off..freq_off + 4].copy_from_slice(&2412u32.to_le_bytes());
+        assert_eq!(parse_realtime_quality(&b).unwrap().band, Band::Ghz24);
+        b[freq_off..freq_off + 4].copy_from_slice(&6125u32.to_le_bytes());
+        assert_eq!(parse_realtime_quality(&b).unwrap().band, Band::Ghz6);
+    }
+
+    #[test]
+    fn realtime_quality_rejects_truncated_or_implausible_shapes() {
+        assert!(parse_realtime_quality(&[0u8; 23]).is_none());
+
+        let mut b = vec![0u8; 296];
+        b[4..8].copy_from_slice(&101u32.to_le_bytes()); // signal > 100
+        assert!(parse_realtime_quality(&b).is_none());
+
+        // numLinks 为 1 但缓冲区只有头 24 字节：不能越界读，signal 仍可读，band 为 Unknown。
+        let mut head_only = vec![0u8; 24];
+        head_only[4..8].copy_from_slice(&80u32.to_le_bytes());
+        head_only[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let q = parse_realtime_quality(&head_only).expect("无完整链路项时退回 Unknown 频段");
+        assert_eq!(q.signal, 80);
+        assert_eq!(q.band, Band::Unknown);
+    }
+
+    #[test]
+    fn netsh_parser_reads_band() {
+        let en = "Name : Wi-Fi\nDescription : Intel(R) AX211\nState : connected\nSSID : MF650-5G\nBand : 5 GHz\nChannel : 161\nSignal : 84%\nProfile : MF650-5G\n";
+        let c = parse_netsh_interfaces(en, "Intel");
+        assert_eq!(c.ssid, "MF650-5G");
+        assert_eq!(c.band, Band::Ghz5);
+        assert_eq!(c.signal, 84);
+    }
+
+    #[test]
+    #[ignore = "读取本机真实无线网卡状态，仅在真机验收时手动运行"]
+    fn live_current_without_location_matches_winrt_and_quality() {
+        let wifi = Windows::new("");
+        if !wifi.radio_on().unwrap_or(false) {
+            eprintln!("无线射频关闭，跳过真机读取断言");
+            return;
+        }
+        let s = wifi.open().expect("打开 WLAN 会话");
+        let winrt = crate::winrt_wifi::connected_profile(&s.guid);
+        let quality = query_realtime_quality(&s)
+            .ok()
+            .and_then(|b| parse_realtime_quality(&b))
+            .map(|q| (q.signal, q.rx_rate_kbps, q.tx_rate_kbps, q.band));
+        s.close();
+        let cur = wifi.current().expect("current() 免位置读取");
+
+        eprintln!("WinRT connected_profile = {winrt:?}");
+        eprintln!("opcode 19 (signal, rx_kbps, tx_kbps, band) = {quality:?}");
+        eprintln!("current() = {cur:?}");
+
+        let (expected_ssid, _) = winrt
+            .expect("WinRT connected_profile 调用成功")
+            .expect("当前有已连接的 WLAN profile");
+        assert_eq!(cur.ssid, expected_ssid, "current() 的 SSID 应与 WinRT GetConnectedSsid 一致");
+        assert!(cur.signal >= 0 && cur.signal <= 100);
     }
 }

@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import {
   Activity,
   ArrowRight,
@@ -22,12 +22,14 @@ import {
 
 import {
   actionLabel,
+  api,
   bandLabel,
   eventKindLabel,
   healthLabel,
   reasonLabel,
   triggerLabel,
   type Health,
+  type Scored,
   type Snapshot,
 } from "@/lib/api";
 import { ago, bytes, clockTime, cn, duration, rate, signalLabel } from "@/lib/utils";
@@ -85,10 +87,33 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
     return { avg, worst, failed, total: recent.length, okCount: ok.length };
   }, [recent]);
 
-  const topCandidates = useMemo(
+  const decisionCandidates = useMemo(
     () => (decision?.candidates ?? []).filter((c) => c.eligible).slice(0, 3),
     [decision],
   );
+  const [manualCandidates, setManualCandidates] = useState<Scored[] | null>(null);
+  const [scanningCandidates, setScanningCandidates] = useState(false);
+  const [scanCandidatesError, setScanCandidatesError] = useState<string | null>(null);
+
+  const topCandidates = decisionCandidates.length > 0 ? decisionCandidates : (manualCandidates ?? []);
+  const quietIdle =
+    topCandidates.length === 0 &&
+    manualCandidates === null &&
+    decision?.trigger === "none" &&
+    health === "healthy";
+
+  const handleScanCandidates = async () => {
+    setScanningCandidates(true);
+    setScanCandidatesError(null);
+    try {
+      const res = await api.rank();
+      setManualCandidates(res.candidates.filter((c) => c.eligible).slice(0, 3));
+    } catch (err) {
+      setScanCandidatesError(String(err));
+    } finally {
+      setScanningCandidates(false);
+    }
+  };
 
   const netStat = useMemo(
     () => status.networks.find((n) => n.ssid.toLowerCase() === current.toLowerCase()),
@@ -393,20 +418,44 @@ export default function Dashboard({ snapshot, onRefresh }: Props) {
         <Card>
           <CardHeader
             title="可用候选"
-            description="按当前策略打分排名前列"
+            description={quietIdle ? "静默期不主动扫描，需要时再扫" : "按当前策略打分排名前列"}
             action={
-              <Button size="sm" variant="ghost" onClick={onRefresh}>
-                刷新
-              </Button>
+              <div className="flex items-center gap-1.5">
+                <Button size="sm" variant="ghost" onClick={onRefresh}>
+                  刷新
+                </Button>
+                <Button size="sm" variant="ghost" onClick={handleScanCandidates} loading={scanningCandidates}>
+                  扫描候选
+                </Button>
+              </div>
             }
           />
           <div className="space-y-2 px-5 pb-5">
             {topCandidates.length === 0 ? (
-              <EmptyState
-                icon={<ShieldAlert className="size-5" />}
-                title="没有可用候选"
-                description="可能都已退避、被排除，或附近只有当前网络。"
-              />
+              scanCandidatesError ? (
+                <EmptyState
+                  icon={<ShieldAlert className="size-5" />}
+                  title="扫描失败"
+                  description={scanCandidatesError}
+                />
+              ) : quietIdle ? (
+                <EmptyState
+                  icon={<Wifi className="size-5" />}
+                  title="后台静默运行中"
+                  description="网络正常时不扫描周边 Wi-Fi、不触发系统位置提示；断网或需要换网时会自动扫描。"
+                  action={
+                    <Button size="sm" variant="secondary" onClick={handleScanCandidates} loading={scanningCandidates}>
+                      立即扫描候选
+                    </Button>
+                  }
+                />
+              ) : (
+                <EmptyState
+                  icon={<ShieldAlert className="size-5" />}
+                  title="没有可用候选"
+                  description="可能都已退避、被排除，或附近只有当前网络。"
+                />
+              )
             ) : (
               topCandidates.map((c) => (
                 <div
